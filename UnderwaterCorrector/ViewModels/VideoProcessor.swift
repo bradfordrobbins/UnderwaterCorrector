@@ -1,0 +1,428 @@
+//
+//  VideoProcessor.swift
+//  UnderwaterCorrector
+//
+//  Processes video frames and exports corrected video
+//
+
+import Foundation
+import AVFoundation
+import CoreImage
+import Photos
+import UIKit
+import Combine
+
+class VideoProcessor: ObservableObject {
+    @Published var progress: Double = 0.0
+    @Published var statusMessage: String = ""
+    @Published var isProcessing: Bool = false
+    
+    private let filterProcessor = FilterProcessor.shared
+    private let context: CIContext
+    private var videoPixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    
+    // Export safeguards
+    private let frameProcessingTimeoutSeconds: TimeInterval = 12
+    private let exportMaxDimensionPhone: CGFloat = 1920
+    private let exportMaxDimensionPad: CGFloat = 2048
+    
+    init() {
+        // Create CIContext with automatic color space handling
+        // This allows Core Image to handle color space conversions automatically
+        // Don't force sRGB - let it use the native color space of the pixel buffer
+        self.context = CIContext()
+    }
+    
+    func processVideo(
+        asset: PHAsset,
+        parameters: FilterParameters,
+        options: FilterOptions = .default,
+        onProgress: @escaping (Double, String) -> Void
+    ) async throws -> URL {
+        isProcessing = true
+        defer { isProcessing = false }
+        
+        // Request AVAsset
+        await MainActor.run { onProgress(0.05, "Loading video...") }
+        guard let avAsset = try? await requestAVAsset(for: asset) else {
+            print("VideoProcessor: ERROR - Failed to load AVAsset")
+            throw VideoProcessorError.assetLoadFailed
+        }
+        
+        // Load video track properties (iOS 16+ async API)
+        await MainActor.run { onProgress(0.10, "Analyzing video...") }
+        let videoTracks = try await avAsset.loadTracks(withMediaType: .video)
+        guard let videoTrack = videoTracks.first else {
+            throw VideoProcessorError.noVideoTrack
+        }
+        
+        let naturalSize = try await videoTrack.load(.naturalSize)
+        let videoSize = cappedExportSize(for: naturalSize)
+        let frameRate = Double(try await videoTrack.load(.nominalFrameRate))
+        let effectiveFrameRate = frameRate > 0 ? frameRate : 30.0
+        
+        // Create output URL
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("mp4")
+        
+        // Remove existing file if present
+        try? FileManager.default.removeItem(at: outputURL)
+        
+        // Setup video writer
+        await MainActor.run { onProgress(0.15, "Preparing video writer...") }
+        guard let writer = try? await setupVideoWriter(
+            outputURL: outputURL,
+            videoSize: videoSize,
+            frameRate: effectiveFrameRate
+        ) else {
+            print("VideoProcessor: ERROR - Failed to setup video writer")
+            throw VideoProcessorError.writerSetupFailed
+        }
+        
+        // Process frames (progress will go from 0.20 to 0.90)
+        do {
+            try await processFrames(
+                asset: avAsset,
+                writer: writer,
+                parameters: parameters,
+                outputSize: videoSize,
+                options: options,
+                onProgress: { frameProgress, message in
+                    // Scale frame progress from 0.20 to 0.90 (20% to 90%)
+                    let scaledProgress = 0.20 + (frameProgress * 0.70)
+                    onProgress(scaledProgress, message)
+                }
+            )
+        } catch {
+            print("VideoProcessor: ERROR during frame processing: \(error)")
+            throw error
+        }
+        
+        // Finalize - use async finishWriting(completionHandler:) for iOS 16+
+        await MainActor.run { onProgress(0.95, "Finalizing video...") }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            writer.finishWriting {
+                continuation.resume()
+            }
+        }
+        
+        guard writer.status == AVAssetWriter.Status.completed else {
+            throw VideoProcessorError.exportFailed
+        }
+        
+        return outputURL
+    }
+    
+    private func requestAVAsset(for asset: PHAsset) async throws -> AVAsset? {
+        return await withCheckedContinuation { continuation in
+            let options = PHVideoRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+            
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
+                continuation.resume(returning: avAsset)
+            }
+        }
+    }
+    
+    private func setupVideoWriter(
+        outputURL: URL,
+        videoSize: CGSize,
+        frameRate: Double
+    ) async throws -> AVAssetWriter {
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        
+        // Video input
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: videoSize.width,
+            AVVideoHeightKey: videoSize.height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 10_000_000,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
+            ]
+        ]
+        
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        videoInput.expectsMediaDataInRealTime = false
+        
+        if writer.canAdd(videoInput) {
+            writer.add(videoInput)
+        }
+        
+        // Pixel buffer adaptor for processed frames
+        let sourceAttributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(videoSize.width),
+            kCVPixelBufferHeightKey as String: Int(videoSize.height),
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: sourceAttributes
+        )
+        self.videoPixelBufferAdaptor = adaptor
+        
+        // Audio input (if available)
+        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
+        audioInput.expectsMediaDataInRealTime = false
+        
+        if writer.canAdd(audioInput) {
+            writer.add(audioInput)
+        }
+        
+        guard writer.startWriting() else {
+            throw VideoProcessorError.writerSetupFailed
+        }
+        
+        return writer
+    }
+    
+    private func processFrames(
+        asset: AVAsset,
+        writer: AVAssetWriter,
+        parameters: FilterParameters,
+        outputSize: CGSize,
+        options: FilterOptions,
+        onProgress: @escaping (Double, String) -> Void
+    ) async throws {
+        // Load tracks (iOS 16+ async API)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        guard let videoTrack = videoTracks.first else {
+            throw VideoProcessorError.noVideoTrack
+        }
+        
+        let reader = try AVAssetReader(asset: asset)
+        
+        // Video reader output
+        let videoOutput = AVAssetReaderTrackOutput(
+            track: videoTrack,
+            outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ]
+        )
+        videoOutput.alwaysCopiesSampleData = false
+        
+        if reader.canAdd(videoOutput) {
+            reader.add(videoOutput)
+        }
+        
+        // Audio reader output (if available)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        if let audioTrack = audioTracks.first {
+            let audioOutput = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
+            if reader.canAdd(audioOutput) {
+                reader.add(audioOutput)
+            }
+        }
+        
+        guard reader.startReading() else {
+            throw VideoProcessorError.readerSetupFailed
+        }
+        
+        guard let videoInput = writer.inputs.first(where: { $0.mediaType == .video }) else {
+            throw VideoProcessorError.writerSetupFailed
+        }
+        guard let adaptor = videoPixelBufferAdaptor, let pixelBufferPool = adaptor.pixelBufferPool else {
+            throw VideoProcessorError.writerSetupFailed
+        }
+        let audioInput = writer.inputs.first { $0.mediaType == .audio }
+        
+        let frameRate = Double(try await videoTrack.load(.nominalFrameRate))
+        let effectiveFrameRate = frameRate > 0 ? frameRate : 30.0
+        
+        var frameCount = 0
+        let duration = try await asset.load(.duration)
+        let durationSeconds = CMTimeGetSeconds(duration)
+        let totalFrames = Int(durationSeconds * effectiveFrameRate)
+        
+        writer.startSession(atSourceTime: .zero)
+        
+        // Initial progress (will be scaled to 0.20 in processVideo)
+        await MainActor.run { onProgress(0.0, "Processing frames...") }
+        
+        // Process video frames
+        var consecutiveUnreadyFrames = 0
+        let maxUnreadyFrames = 300 // About 10 seconds at 30fps
+        
+        while reader.status == .reading {
+            if let sampleBuffer = videoOutput.copyNextSampleBuffer() {
+                // Check if video input is ready before processing
+                if !videoInput.isReadyForMoreMediaData {
+                    consecutiveUnreadyFrames += 1
+                    if consecutiveUnreadyFrames > maxUnreadyFrames {
+                        print("VideoProcessor: ERROR - Video input not ready for too long, possible writer issue")
+                        reader.cancelReading()
+                        throw VideoProcessorError.exportFailed
+                    }
+                    // Wait a bit before trying the next frame
+                    try await Task.sleep(nanoseconds: 33_333_333) // ~30fps
+                    continue
+                }
+                
+                guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+                    continue
+                }
+                
+                // Create CIImage from pixel buffer
+                let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+                
+                // Scale input to output size if needed
+                let scaledInput = scaledInputImageIfNeeded(ciImage, targetSize: outputSize)
+                
+                // Apply full filter pipeline (matches preview) with timeout guard
+                let processedImage = try processCIImageWithTimeout(
+                    scaledInput,
+                    parameters: parameters,
+                    options: options
+                )
+                
+                // Allocate output pixel buffer
+                var outputPixelBuffer: CVPixelBuffer?
+                let status = CVPixelBufferPoolCreatePixelBuffer(nil, pixelBufferPool, &outputPixelBuffer)
+                guard status == kCVReturnSuccess, let renderedBuffer = outputPixelBuffer else {
+                    print("VideoProcessor: Failed to allocate output pixel buffer (\(status))")
+                    continue
+                }
+                
+                // Render to output pixel buffer
+                let colorSpace = CGColorSpaceCreateDeviceRGB()
+                let renderExtent = CGRect(origin: .zero, size: outputSize)
+                context.render(processedImage, to: renderedBuffer, bounds: renderExtent, colorSpace: colorSpace)
+                
+                let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                if videoInput.isReadyForMoreMediaData {
+                    if !adaptor.append(renderedBuffer, withPresentationTime: presentationTime) {
+                        print("VideoProcessor: Failed to append processed frame")
+                    }
+                    consecutiveUnreadyFrames = 0
+                }
+                
+                frameCount += 1
+                
+                // Update progress every 10 frames to reduce overhead
+                if frameCount % 10 == 0 || frameCount == 1 {
+                    let progress = Double(frameCount) / Double(max(totalFrames, 1))
+                    await MainActor.run { onProgress(progress, "Processing frame \(frameCount)/\(totalFrames)") }
+                }
+            } else {
+                break
+            }
+        }
+        
+        // Handle audio if present
+        if let audioOutput = reader.outputs.first(where: { $0.mediaType == .audio }),
+           let audioInput = audioInput {
+            while reader.status == .reading {
+                if let sampleBuffer = audioOutput.copyNextSampleBuffer(),
+                   audioInput.isReadyForMoreMediaData {
+                    audioInput.append(sampleBuffer)
+                } else {
+                    break
+                }
+            }
+            audioInput.markAsFinished()
+        }
+        
+        videoInput.markAsFinished()
+        
+        if reader.status == .reading {
+            reader.cancelReading()
+        }
+    }
+    
+    enum VideoProcessorError: LocalizedError {
+        case assetLoadFailed
+        case writerSetupFailed
+        case readerSetupFailed
+        case noVideoTrack
+        case exportFailed
+        case frameProcessingTimedOut
+        
+        var errorDescription: String? {
+            switch self {
+            case .assetLoadFailed:
+                return "Failed to load video asset"
+            case .writerSetupFailed:
+                return "Failed to setup video writer"
+            case .readerSetupFailed:
+                return "Failed to setup video reader"
+            case .noVideoTrack:
+                return "Video has no video track"
+            case .exportFailed:
+                return "Video export failed"
+            case .frameProcessingTimedOut:
+                return "Frame processing timed out"
+            }
+        }
+    }
+    
+    // MARK: - Export helpers
+    
+    private func cappedExportSize(for size: CGSize) -> CGSize {
+        let maxDimension: CGFloat
+        switch UIDevice.current.userInterfaceIdiom {
+        case .phone:
+            maxDimension = exportMaxDimensionPhone
+        case .pad:
+            maxDimension = exportMaxDimensionPad
+        default:
+            maxDimension = exportMaxDimensionPad
+        }
+        
+        let width = size.width
+        let height = size.height
+        let maxCurrent = max(width, height)
+        guard maxCurrent > maxDimension else {
+            return size
+        }
+        
+        let scale = maxDimension / maxCurrent
+        var newWidth = floor((width * scale) / 2.0) * 2.0
+        var newHeight = floor((height * scale) / 2.0) * 2.0
+        newWidth = max(newWidth, 2.0)
+        newHeight = max(newHeight, 2.0)
+        let capped = CGSize(width: newWidth, height: newHeight)
+        print("VideoProcessor: Capping export size from \(size) to \(capped)")
+        return capped
+    }
+    
+    private func scaledInputImageIfNeeded(_ image: CIImage, targetSize: CGSize) -> CIImage {
+        let extent = image.extent
+        guard !extent.isEmpty, !extent.isInfinite else { return image }
+        let scaleX = targetSize.width / extent.width
+        let scaleY = targetSize.height / extent.height
+        guard abs(scaleX - 1.0) > 0.0001 || abs(scaleY - 1.0) > 0.0001 else {
+            return image
+        }
+        let transform = CGAffineTransform(scaleX: scaleX, y: scaleY)
+        return image.transformed(by: transform)
+    }
+    
+    private func processCIImageWithTimeout(
+        _ image: CIImage,
+        parameters: FilterParameters,
+        options: FilterOptions
+    ) throws -> CIImage {
+        let semaphore = DispatchSemaphore(value: 0)
+        var output: CIImage?
+        DispatchQueue.global(qos: .userInitiated).async {
+            output = self.filterProcessor.processCIImageForVideo(
+                image,
+                parameters: parameters,
+                options: options
+            )
+            semaphore.signal()
+        }
+        
+        let timeout: DispatchTime = .now() + frameProcessingTimeoutSeconds
+        if semaphore.wait(timeout: timeout) == .timedOut {
+            print("VideoProcessor: Frame processing timed out")
+            throw VideoProcessorError.frameProcessingTimedOut
+        }
+        
+        return output ?? image
+    }
+}
+

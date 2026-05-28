@@ -1,0 +1,60 @@
+name: UnderwaterCorrector
+
+options:
+  bundleIdPrefix: com.brad
+  deploymentTarget:
+    iOS: "26.0"
+  developmentLanguage: en
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+
+targets:
+  UnderwaterCorrector:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: UnderwaterCorrector
+    resources:
+      - path: UnderwaterCorrector/Assets.xcassets
+    info:
+      path: UnderwaterCorrector/Info.plist
+      properties:
+        CFBundleDisplayName: Underwater Corrector
+        CFBundleIdentifier: com.brad.UnderwaterCorrector
+        CFBundleName: UnderwaterCorrector
+        CFBundlePackageType: APPL
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+        NSPhotoLibraryUsageDescription: "This app needs access to your photo library to select and save corrected photos and videos."
+        NSPhotoLibraryAddUsageDescription: "This app needs permission to save corrected photos and videos to your photo library."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.brad.UnderwaterCorrector
+        DEVELOPMENT_TEAM: ""
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+        TARGETED_DEVICE_FAMILY: "2"
+        INFOPLIST_FILE: UnderwaterCorrector/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_PREVIEWS: YES
+        CODE_SIGN_STYLE: Automatic
+
+schemes:
+  UnderwaterCorrector:
+    build:
+      targets:
+        UnderwaterCorrector: all
+    run:
+      config: Debug
+    archive:
+      config: Release
