@@ -2,62 +2,49 @@
 //  SimpleControlsView.swift
 //  UnderwaterCorrector
 //
-//  Mjölnir-style two-column slider rail for underwater correction.
+//  Single left rail: common scene controls + background / foreground pipeline columns.
 //
 
 import SwiftUI
 
 struct SimpleControlsView: View {
     @Binding var settings: SimpleFilterSettings
+    @Binding var filterOptions: FilterOptions
     var depthAwareFallbackActive: Bool = false
     var onReset: (() -> Void)?
-    var onShowAdvanced: (() -> Void)?
     var onShowPresets: (() -> Void)?
     
     var body: some View {
         ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 20) {
-                actionButtons
-                
-                underwaterSection
+            VStack(alignment: .leading, spacing: 16) {
+                commonSection
                 Divider()
-                toneSection
+                pipelineColumnsSection
                 Divider()
-                colorSection
-                Divider()
-                detailSection
+                pipelineOptionsSection
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 16)
         }
     }
     
-    private var actionButtons: some View {
-        VStack(spacing: 8) {
-            if let resetAction = onReset {
-                Button(action: resetAction) {
-                    Label("Reset to Defaults", systemImage: "arrow.counterclockwise")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-            
+    // MARK: - Top: shared controls
+    
+    private var commonSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                if let presets = onShowPresets {
-                    Button(action: presets) {
-                        Label("Presets", systemImage: "list.bullet")
+                if let resetAction = onReset {
+                    Button(action: resetAction) {
+                        Label("Reset", systemImage: "arrow.counterclockwise")
                             .font(.system(size: 12, weight: .medium))
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
-                
-                if let advanced = onShowAdvanced {
-                    Button(action: advanced) {
-                        Label("Advanced", systemImage: "slider.horizontal.3")
+                if let presets = onShowPresets {
+                    Button(action: presets) {
+                        Label("Presets", systemImage: "list.bullet")
                             .font(.system(size: 12, weight: .medium))
                             .frame(maxWidth: .infinity)
                     }
@@ -71,141 +58,138 @@ struct SimpleControlsView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
-        }
-    }
-    
-    private var underwaterSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionHeader("Underwater")
-            LazyVGrid(columns: twoColumns, spacing: 14) {
-                SimpleParameterSlider(title: "Depth (ft)",
-                                      value: depthBinding,
-                                      range: 10...150, step: 1)
-                
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Water Type")
-                        .font(.system(size: 12, weight: .medium))
-                    Picker("Water Type", selection: waterProfileBinding) {
-                        ForEach(FilterParameters.WaterProfile.allCases) { profile in
-                            Text(profile.displayName).tag(profile)
-                        }
+            
+            SimpleParameterSlider(title: "Depth (ft)",
+                                  value: depthBinding,
+                                  range: 10...150, step: 1)
+            
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Water Type")
+                    .font(.system(size: 12, weight: .medium))
+                Picker("Water Type", selection: waterProfileBinding) {
+                    ForEach(FilterParameters.WaterProfile.allCases) { profile in
+                        Text(profile.displayName).tag(profile)
                     }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
                 }
-                
-                SimpleParameterSlider(title: "Dehaze",
-                                      value: $settings.dehazingIntensity,
-                                      range: 0...100, step: 1)
-                SimpleParameterSlider(title: "Detail Recovery",
-                                      value: $settings.exposureFusionStrength,
-                                      range: 0...100, step: 1)
-                SimpleParameterSlider(title: "Local Contrast",
-                                      value: $settings.claheStrength,
-                                      range: 0...100, step: 1)
+                .pickerStyle(.menu)
+                .labelsHidden()
             }
             
-            Toggle(isOn: $settings.openWaterClarityEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Open Water Clarity")
-                        .font(.system(size: 12, weight: .medium))
-                    Text("Neutralizes blue veiling in open water; keeps vivid subjects.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+            SimpleParameterSlider(title: "Water Temp",
+                                  value: $settings.temperature,
+                                  range: 3500...9000, step: 25)
+            Text("Cooler ← K → Warmer")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            SimpleParameterSlider(title: "Water Tint",
+                                  value: $settings.tint,
+                                  range: -80...80, step: 1)
+            Text("Green ← → Magenta")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+    }
+    
+    // MARK: - Middle: background | foreground
+    
+    private var pipelineColumnsSection: some View {
+        HStack(alignment: .top, spacing: 10) {
+            backgroundColumn
+                .frame(maxWidth: .infinity)
+            Divider()
+            foregroundColumn
+                .frame(maxWidth: .infinity)
+        }
+    }
+    
+    private var backgroundColumn: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            columnTitle("Background")
+            
+            pipelineStep("Denoise") {
+                Text("Auto")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            
+            pipelineStep("White Balance") {
+                linkedControlNote("Water Temp & Tint above")
+            }
+            
+            pipelineStep("Shadows") {
+                VStack(spacing: 10) {
+                    SimpleParameterSlider(title: "Shadow Lift",
+                                          value: $settings.backgroundShadowAmount,
+                                          range: 0...0.4, step: 0.01)
+                    SimpleParameterSlider(title: "Highlight",
+                                          value: $settings.backgroundHighlightAmount,
+                                          range: 0...0.8, step: 0.01)
                 }
             }
-            .toggleStyle(.switch)
-            .padding(.top, 4)
-        }
-    }
-    
-    private var toneSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionHeader("Tone (gentle)")
-            Text("Raise only if the image stays too dark after detail recovery.")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-                .padding(.leading, 4)
-            LazyVGrid(columns: twoColumns, spacing: 14) {
-                SimpleParameterSlider(title: "Shadow Lift",
-                                      value: $settings.shadowAmount,
-                                      range: 0...0.6, step: 0.01)
-                SimpleParameterSlider(title: "Highlight",
-                                      value: $settings.highlightAmount,
-                                      range: 0...0.8, step: 0.01)
-                SimpleParameterSlider(title: "Radius",
-                                      value: $settings.highlightShadowRadius,
-                                      range: 0...40, step: 1)
-            }
-        }
-    }
-    
-    private var colorSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionHeader("Color")
-            LazyVGrid(columns: twoColumns, spacing: 14) {
-                SimpleToggleCell(title: "Enable Color Adjust", isOn: $settings.colorAdjustEnabled)
-                Color.clear.frame(height: 1)
-                
-                SimpleParameterSlider(title: "Temp",
-                                      value: $settings.temperature,
-                                      range: 2000...10000, step: 50,
-                                      isDisabled: !settings.colorAdjustEnabled)
-                SimpleParameterSlider(title: "Tint",
-                                      value: $settings.tint,
-                                      range: -100...100, step: 1,
-                                      isDisabled: !settings.colorAdjustEnabled)
-                SimpleParameterSlider(title: "Boost Red",
-                                      value: $settings.boostRed,
-                                      range: 0...2.0, step: 0.01,
-                                      isDisabled: !settings.colorAdjustEnabled)
-                SimpleParameterSlider(title: "Boost Green",
-                                      value: $settings.boostGreen,
-                                      range: 0...2.0, step: 0.01,
-                                      isDisabled: !settings.colorAdjustEnabled)
-                SimpleParameterSlider(title: "Boost Blue",
-                                      value: $settings.boostBlue,
-                                      range: 0...2.0, step: 0.01,
-                                      isDisabled: !settings.colorAdjustEnabled)
-                SimpleParameterSlider(title: "Vibrancy",
-                                      value: $settings.vibrancy,
-                                      range: -1.0...1.0, step: 0.01,
-                                      isDisabled: !settings.colorAdjustEnabled)
-            }
-        }
-    }
-    
-    private var detailSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionHeader("Optional polish")
-            Text("Can cause halos on edges. Prefer detail recovery above.")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-                .padding(.leading, 4)
-            SimpleToggleCell(title: "Enable clarity / sharpen / vignette",
-                             isOn: $settings.optionalPolishEnabled)
-            if settings.optionalPolishEnabled {
-                LazyVGrid(columns: twoColumns, spacing: 14) {
-                    SimpleParameterSlider(title: "Clarity",
-                                          value: $settings.clarity,
-                                          range: 0...40, step: 1,
-                                          isDisabled: !settings.colorAdjustEnabled)
-                    SimpleParameterSlider(title: "Sharpen",
-                                          value: $settings.sharpenStrength,
-                                          range: 0...1.0, step: 0.01,
-                                          isDisabled: !settings.colorAdjustEnabled)
-                    SimpleParameterSlider(title: "Vignette",
-                                          value: $settings.vignetteIntensity,
-                                          range: -1.0...1.0, step: 0.01,
-                                          isDisabled: !settings.colorAdjustEnabled)
-                    SimpleParameterSlider(title: "Vignette Radius",
-                                          value: $settings.vignetteRadius,
-                                          range: 0...2.0, step: 0.01,
-                                          isDisabled: !settings.colorAdjustEnabled)
+            
+            pipelineStep("Color") {
+                VStack(spacing: 10) {
+                    SimpleParameterSlider(title: "Contrast",
+                                          value: $settings.backgroundContrast,
+                                          range: 0.95...1.15, step: 0.01)
+                    SimpleParameterSlider(title: "Blue Saturation",
+                                          value: $settings.backgroundSaturation,
+                                          range: 0.80...1.10, step: 0.01)
                 }
             }
         }
     }
+    
+    private var foregroundColumn: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            columnTitle("Foreground")
+            
+            pipelineStep("Red Recovery") {
+                linkedControlNote("Depth above")
+            }
+            
+            pipelineStep("Shadows") {
+                VStack(spacing: 10) {
+                    SimpleParameterSlider(title: "Shadow Lift",
+                                          value: $settings.shadowAmount,
+                                          range: 0...0.6, step: 0.01)
+                    SimpleParameterSlider(title: "Highlight",
+                                          value: $settings.highlightAmount,
+                                          range: 0...0.8, step: 0.01)
+                }
+            }
+            
+            pipelineStep("Color") {
+                VStack(spacing: 10) {
+                    SimpleParameterSlider(title: "Contrast",
+                                          value: $settings.foregroundContrast,
+                                          range: 100...155, step: 1)
+                    SimpleParameterSlider(title: "Saturation",
+                                          value: $settings.foregroundSaturation,
+                                          range: 1.0...1.5, step: 0.01)
+                }
+            }
+            
+            pipelineStep("Sharpen") {
+                SimpleParameterSlider(title: "Intensity",
+                                      value: $settings.foregroundSharpenIntensity,
+                                      range: 0...1.0, step: 0.05)
+            }
+        }
+    }
+    
+    private var pipelineOptionsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            columnTitle("Pipeline")
+            Toggle("Dual Pipeline (Vision Mask)", isOn: $filterOptions.enableSemanticDualPipeline)
+                .font(.system(size: 12, weight: .medium))
+            Toggle("Mask Refinement (gaps + edge tighten)", isOn: $filterOptions.enableSemanticMaskRefinement)
+                .font(.system(size: 12, weight: .medium))
+                .disabled(!filterOptions.enableSemanticDualPipeline)
+        }
+    }
+    
+    // MARK: - Bindings
     
     private var depthBinding: Binding<Double> {
         Binding(
@@ -227,16 +211,28 @@ struct SimpleControlsView: View {
         )
     }
     
-    private var twoColumns: [GridItem] {
-        [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
-    }
+    // MARK: - Helpers
     
-    private func sectionHeader(_ title: String) -> some View {
+    private func columnTitle(_ title: String) -> some View {
         Text(title.uppercased())
             .font(.system(size: 11, weight: .semibold))
-            .tracking(0.6)
+            .tracking(0.5)
             .foregroundStyle(.secondary)
-            .padding(.leading, 4)
+    }
+    
+    private func pipelineStep<Content: View>(_ name: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(name)
+                .font(.system(size: 11, weight: .semibold))
+            content()
+        }
+    }
+    
+    private func linkedControlNote(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10))
+            .foregroundStyle(.tertiary)
+            .italic()
     }
 }
 
@@ -251,11 +247,11 @@ private struct SimpleParameterSlider: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(isDisabled ? .tertiary : .primary)
                 Spacer()
                 Text(formattedValue)
-                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .font(.system(size: 10, weight: .regular, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
             Slider(value: $value, in: range, step: step)
@@ -268,18 +264,5 @@ private struct SimpleParameterSlider: View {
             return String(format: "%.0f", value)
         }
         return String(format: "%.2f", value)
-    }
-}
-
-private struct SimpleToggleCell: View {
-    let title: String
-    @Binding var isOn: Bool
-    
-    var body: some View {
-        Toggle(isOn: $isOn) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-        }
-        .toggleStyle(.switch)
     }
 }

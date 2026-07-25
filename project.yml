@@ -1,7 +1,7 @@
 name: UnderwaterCorrector
 
 options:
-  bundleIdPrefix: com.brad
+  bundleIdPrefix: com.pbandjlogic
   deploymentTarget:
     iOS: "26.0"
   developmentLanguage: en
@@ -24,7 +24,7 @@ targets:
       path: UnderwaterCorrector/Info.plist
       properties:
         CFBundleDisplayName: Underwater Corrector
-        CFBundleIdentifier: com.brad.UnderwaterCorrector
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleName: UnderwaterCorrector
         CFBundlePackageType: APPL
         CFBundleShortVersionString: "1.0"
@@ -40,14 +40,18 @@ targets:
         NSPhotoLibraryAddUsageDescription: "This app needs permission to save corrected photos and videos to your photo library."
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.brad.UnderwaterCorrector
-        DEVELOPMENT_TEAM: ""
+        PRODUCT_BUNDLE_IDENTIFIER: com.pbandjlogic.UnderwaterCorrector
+        DEVELOPMENT_TEAM: FTS8QD7ABM
         IPHONEOS_DEPLOYMENT_TARGET: "26.0"
         TARGETED_DEVICE_FAMILY: "2"
         INFOPLIST_FILE: UnderwaterCorrector/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
         ENABLE_PREVIEWS: YES
         CODE_SIGN_STYLE: Automatic
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - $(inherited)
+          - CI_SILENCE_GL_DEPRECATION=1
 
 schemes:
   UnderwaterCorrector:

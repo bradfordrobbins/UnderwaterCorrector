@@ -12,6 +12,8 @@ struct BeforeAfterSplitView: View {
     let correctedImage: UIImage?
     let isLoadingOriginal: Bool
     let isProcessing: Bool
+    var semanticMaskOverlay: UIImage?
+    var showsSemanticMaskOverlay: Bool = false
     
     @State private var sliderPosition: CGFloat = 0.5
     
@@ -65,6 +67,14 @@ struct BeforeAfterSplitView: View {
                 
                 dividerOverlay(in: geo)
                 labelOverlay
+
+                if showsSemanticMaskOverlay, let overlay = semanticMaskOverlay {
+                    Image(uiImage: overlay)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .allowsHitTesting(false)
+                }
             }
             .gesture(
                 DragGesture(minimumDistance: 0)

@@ -88,16 +88,7 @@ struct ContentView: View {
                             Label("Back", systemImage: "chevron.left")
                         }
                     }
-                    
-                    // Help button - handled by EditorView
-                    
-                    // Save button
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button(action: { triggerSave = true }) {
-                            Text("Save to Photos")
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
+                    // Mask, help, regenerate, and Save live on EditorView's trailing toolbar.
                 }
             }
             .alert("Photo Library Access Required", isPresented: $showPermissionAlert) {
@@ -111,7 +102,7 @@ struct ContentView: View {
                 Text("Please grant photo library access in Settings to use this app.")
             }
             // STANDARD: onChange modifier for PhotosPickerItem selection (iOS 16+)
-            .onChange(of: selectedPickerItem) { newItem in
+            .onChange(of: selectedPickerItem) { _, newItem in
                 guard let item = newItem, !isLoadingAsset else { return }
                 isLoadingAsset = true
                 Task { @MainActor in

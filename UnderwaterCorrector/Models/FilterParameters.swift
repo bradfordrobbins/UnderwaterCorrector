@@ -76,8 +76,20 @@ struct FilterParameters: Codable, Equatable {
     /// Neutralize blue open-water veiling (clearer, less saturated ocean look).
     var openWaterClarityEnabled: Bool = false
     
+    // Dual-pipeline tuning (simple UI)
+    var backgroundShadowAmount: Double = 0.0
+    var backgroundHighlightAmount: Double = 0.40
+    var backgroundContrastScale: Double = 1.05
+    var backgroundSaturationScale: Double = 0.95
+    /// Open-water dehaze only (0–15 typical); depth curve fills this in simple UI mode.
+    var backgroundDehazeIntensity: Double = 0.0
+    /// Blue/cyan luminance on water pixels (depth curve; not exposed as its own slider yet).
+    var backgroundBlueLuminanceScale: Double = 1.0
+    var foregroundSaturationScale: Double = 1.15
+    var foregroundSharpenIntensity: Double = 0.5
+    
     static let `default`: FilterParameters = {
-        FilterParameters.calculateParametersFromDepth(20.0, profile: .caribbeanWarm)
+        FilterParameters.calculateParametersFromDepth(40.0, profile: .caribbeanWarm)
     }()
     
     // Helper to validate and clamp values
@@ -118,6 +130,14 @@ struct FilterParameters: Codable, Equatable {
         params.clarity = max(0.0, min(100.0, params.clarity))
         params.vignetteIntensity = max(-2.0, min(2.0, params.vignetteIntensity))
         params.vignetteRadius = max(0.0, min(2.0, params.vignetteRadius))
+        params.backgroundShadowAmount = max(0.0, min(1.0, params.backgroundShadowAmount))
+        params.backgroundHighlightAmount = max(0.0, min(1.0, params.backgroundHighlightAmount))
+        params.backgroundContrastScale = max(0.8, min(1.25, params.backgroundContrastScale))
+        params.backgroundSaturationScale = max(0.85, min(1.15, params.backgroundSaturationScale))
+        params.backgroundDehazeIntensity = max(0.0, min(20.0, params.backgroundDehazeIntensity))
+        params.backgroundBlueLuminanceScale = max(0.9, min(1.25, params.backgroundBlueLuminanceScale))
+        params.foregroundSaturationScale = max(1.0, min(1.6, params.foregroundSaturationScale))
+        params.foregroundSharpenIntensity = max(0.0, min(1.0, params.foregroundSharpenIntensity))
         return params
     }
     
@@ -199,32 +219,14 @@ struct FilterParameters: Codable, Equatable {
         
         // --- STAGE 3: GLOBAL POLISH (LAB) ---
         
-        // White Balance:
-        // Tint < 100 adds Magenta (kills Green)
-        // Temp > 100 adds Yellow (kills Blue)
-        if clampedDepth < 40.0 {
-            // SHALLOW (Green Zone)
-            // Keep your existing balanced curve
-            params.whiteBalanceTint = max(85.0, 100.0 - (clampedDepth - 10.0) * 1.0)
-            params.whiteBalanceTemp = min(112.0, 100.0 + (clampedDepth - 10.0) * 0.6)
-            // SATURATION:
-            // Old (Grey): 100.0
-            // New: 110.0
-            // We add a bit more polish at the end.
+        // Legacy / advanced WB curve (simple UI uses UnderwaterDepthCurves.backgroundWhiteBalance).
+        if clampedDepth <= 45.0 {
+            params.whiteBalanceTint = max(88.0, 100.0 - (clampedDepth - 10.0) * 0.55)
+            params.whiteBalanceTemp = min(118.0, 100.0 + (clampedDepth - 10.0) * 0.45)
             params.saturation = 110.0
         } else {
-            // DEEP WATER (Blue Zone)
-            
-            // TINT: Ease back green further to reduce blue cast
-            params.whiteBalanceTint = min(115.0, 80.0 + (clampedDepth - 40.0) * 0.6)
-            
-            // TEMP: Add more yellow to counter blue
-            params.whiteBalanceTemp = min(155.0, 122.0 + (clampedDepth - 40.0) * 0.7)
-            
-            // SATURATION:
-            // Old: 95.0 (played it safe)
-            // New: 140.0 (Smart Vibrance is water-aware)
-            // This boosts fish/coral while keeping water controlled.
+            params.whiteBalanceTint = max(90.0, 92.0 - (clampedDepth - 45.0) * 0.08)
+            params.whiteBalanceTemp = min(128.0, 112.0 + (clampedDepth - 45.0) * 0.35)
             params.saturation = 140.0
         }
         
@@ -238,7 +240,7 @@ struct FilterParameters: Codable, Equatable {
         // Global RGB compensation (works with depth-aware mask + white balance)
         params.redMultiplier = min(2.4, 1.12 + depthOffset * 0.014)
         params.greenMultiplier = max(0.88, 1.04 - depthOffset * 0.0025)
-        params.blueMultiplier = max(0.72, 0.96 - depthOffset * 0.0045)
+        params.blueMultiplier = max(0.82, 0.98 - depthOffset * 0.0035)
         
         params.dehazingIntensity = min(70.0, 22.0 + depthOffset * 0.35)
         params.claheStrength = min(50.0, 28.0 + depthOffset * 0.18)

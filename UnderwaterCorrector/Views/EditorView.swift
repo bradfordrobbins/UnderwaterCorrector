@@ -10,6 +10,7 @@
 
 import SwiftUI
 import AVFoundation
+import CoreImage
 
 struct EditorView: View {
     let asset: MediaAsset
@@ -20,11 +21,11 @@ struct EditorView: View {
     @State private var parameters: FilterParameters
     @State private var filterOptions = FilterOptions.default
     @State private var originalImage: UIImage?
+    @State private var fullResolutionImage: UIImage?
     @State private var correctedImage: UIImage?
     @State private var isLoading = false
     @State private var isFiltering = false
     @State private var controlsExpanded = true
-    @State private var showAdvancedControls = false
     @State private var showPresets = false
     @State private var showProgress = false
     @State private var showHelp = false
@@ -49,6 +50,18 @@ struct EditorView: View {
     @State private var isPlaying = false
     @State private var playbackTask: Task<Void, Never>?
     
+    // Semantic mask debug (Phase 1)
+    @State private var showSemanticMaskOverlay = false
+    @State private var semanticMaskOverlay: UIImage?
+    @State private var semanticMaskStatus: String?
+    @State private var isGeneratingSemanticMask = false
+    @State private var semanticMaskTask: Task<Void, Never>?
+    @State private var semanticRawMask: CIImage?
+    @State private var semanticFeatheredMask: CIImage?
+    @State private var semanticMaskSmoother = SemanticMaskTemporalSmoother()
+    @State private var lastVideoMaskKeyframeTime: Double = -1
+    private let videoMaskKeyframeInterval: Double = 0.5
+    
     // Save trigger binding (for toolbar button)
     var onSaveTrigger: Binding<Bool>?
     
@@ -72,25 +85,6 @@ struct EditorView: View {
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: controlsExpanded)
         .sheet(isPresented: $showPresets) {
             PresetManagementView(parameters: $parameters)
-        }
-        .sheet(isPresented: $showAdvancedControls) {
-            NavigationStack {
-                ControlPanelView(
-                    parameters: $parameters,
-                    filterOptions: $filterOptions,
-                    onSave: saveCorrectedMedia,
-                    onClose: { showAdvancedControls = false },
-                    onShowPresets: { showPresets = true },
-                    depthAwareFallbackActive: depthAwareFallbackActive
-                )
-                .navigationTitle("Advanced Controls")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("Done") { showAdvancedControls = false }
-                    }
-                }
-            }
         }
         .sheet(isPresented: $showHelp) {
             HelpView()
@@ -138,11 +132,42 @@ struct EditorView: View {
             .presentationDetents([.height(280)])
             .interactiveDismissDisabled()
         }
-        // Toolbar: help only (controls live in collapsible left rail)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button(action: toggleSemanticMaskOverlay) {
+                    Image(systemName: showSemanticMaskOverlay
+                          ? "person.and.background.dotted.fill"
+                          : "person.and.background.dotted")
+                }
+                .buttonStyle(.bordered)
+                .tint(showSemanticMaskOverlay ? .green : .primary)
+                .disabled(originalImage == nil)
+                .accessibilityLabel(showSemanticMaskOverlay ? "Hide mask overlay" : "Show mask overlay")
+
+                Button(action: {
+                    guard originalImage != nil else { return }
+                    semanticMaskTask = Task { @MainActor in
+                        await generateSemanticMask()
+                        if filterOptions.enableSemanticDualPipeline {
+                            scheduleFilterUpdate()
+                        }
+                    }
+                }) {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(originalImage == nil || isGeneratingSemanticMask)
+                .accessibilityLabel("Regenerate mask")
+
                 Button(action: { showHelp = true }) {
                     Image(systemName: "questionmark.circle")
+                }
+                .accessibilityLabel("Help")
+
+                if onSaveTrigger != nil {
+                    Button(action: { onSaveTrigger?.wrappedValue = true }) {
+                        Text("Save to Photos")
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
             }
         }
@@ -156,37 +181,61 @@ struct EditorView: View {
                 await loadOriginalImage()
             }
         }
-        .onChange(of: asset.id) { _ in
+        .onChange(of: asset.id) { _, _ in
             // Cancel previous tasks
             loadTask?.cancel()
             filterTask?.cancel()
             // Reset images when asset changes
             originalImage = nil
+            fullResolutionImage = nil
             correctedImage = nil
+            semanticMaskOverlay = nil
+            semanticMaskStatus = nil
+            semanticFeatheredMask = nil
+            semanticRawMask = nil
+            semanticMaskSmoother.reset()
+            lastVideoMaskKeyframeTime = -1
+            showSemanticMaskOverlay = false
+            semanticMaskTask?.cancel()
             loadTask = Task { @MainActor in
                 await loadOriginalImage()
             }
         }
-        .onChange(of: simpleSettings) { newSettings in
+        .onChange(of: simpleSettings) { _, newSettings in
             suppressParameterSync = true
             parameters = newSettings.toFilterParameters()
             filterOptions = newSettings.toFilterOptions(base: filterOptions)
             suppressParameterSync = false
+            if semanticRawMask != nil {
+                rebuildSemanticCompositeMask()
+            }
             scheduleFilterUpdate()
         }
-        .onChange(of: parameters) { newParams in
+        .onChange(of: parameters) { _, newParams in
             if !suppressParameterSync {
+                suppressParameterSync = true
                 simpleSettings = SimpleFilterSettings.from(newParams)
+                suppressParameterSync = false
                 scheduleFilterUpdate()
             }
         }
-        .onChange(of: filterOptions) { _ in
-            filterTask?.cancel()
-            filterTask = Task { @MainActor in
-                await applyFilter(with: parameters)
+        .onChange(of: filterOptions.enableSemanticMaskRefinement) { _, _ in
+            if semanticRawMask != nil {
+                rebuildSemanticCompositeMask()
             }
+            scheduleFilterUpdate()
         }
-        .onChange(of: currentTime) { newValue in
+        .onChange(of: filterOptions.enableSemanticDualPipeline) { _, dualOn in
+            if !dualOn {
+                simpleSettings.syncFromDepthCurve()
+                parameters = simpleSettings.toFilterParameters()
+            }
+            scheduleFilterUpdate()
+        }
+        .onChange(of: filterOptions) { _, _ in
+            scheduleFilterUpdate()
+        }
+        .onChange(of: currentTime) { _, newValue in
             // When time changes programmatically (during playback), update frame
             // Slider drags are handled separately in onEditingChanged
             if asset.mediaType == .video && isPlaying {
@@ -195,7 +244,7 @@ struct EditorView: View {
                 }
             }
         }
-        .onChange(of: onSaveTrigger?.wrappedValue ?? false) { newValue in
+        .onChange(of: onSaveTrigger?.wrappedValue ?? false) { _, newValue in
             // Watch for save trigger from toolbar
             if newValue {
                 saveCorrectedMedia()
@@ -207,6 +256,9 @@ struct EditorView: View {
             filterTask?.cancel()
             debounceTask?.cancel()
             playbackTask?.cancel()
+            semanticMaskTask?.cancel()
+            showProgress = false
+            isFiltering = false
         }
     }
     
@@ -215,12 +267,12 @@ struct EditorView: View {
     @ViewBuilder
     private func editorLayout(for size: CGSize) -> some View {
         HStack(spacing: 0) {
-            CollapsibleLeftRail(isExpanded: $controlsExpanded) {
+            CollapsibleLeftRail(isExpanded: $controlsExpanded, expandedWidth: 400) {
                 SimpleControlsView(
                     settings: $simpleSettings,
+                    filterOptions: $filterOptions,
                     depthAwareFallbackActive: depthAwareFallbackActive,
                     onReset: resetSimpleSettings,
-                    onShowAdvanced: { showAdvancedControls = true },
                     onShowPresets: { showPresets = true }
                 )
             }
@@ -230,8 +282,15 @@ struct EditorView: View {
                     originalImage: originalImage,
                     correctedImage: correctedImage,
                     isLoadingOriginal: isLoading,
-                    isProcessing: isFiltering
+                    isProcessing: isFiltering,
+                    semanticMaskOverlay: semanticMaskOverlay,
+                    showsSemanticMaskOverlay: showSemanticMaskOverlay
                 )
+                
+                semanticMaskStatusView
+                    .padding(.top, 12)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 
                 if asset.mediaType == .video {
                     videoControlsView
@@ -244,11 +303,51 @@ struct EditorView: View {
         }
     }
     
+    @ViewBuilder
+    private var semanticMaskStatusView: some View {
+        if isGeneratingSemanticMask {
+            Label("Analyzing subjects…", systemImage: "brain")
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+        } else if let semanticMaskStatus {
+            Label(semanticMaskStatus, systemImage: "person.and.background.dotted")
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+        }
+    }
+    
+    @MainActor
+    private func toggleSemanticMaskOverlay() {
+        guard originalImage != nil else { return }
+
+        if showSemanticMaskOverlay {
+            showSemanticMaskOverlay = false
+            return
+        }
+
+        showSemanticMaskOverlay = true
+        if semanticRawMask != nil {
+            rebuildSemanticCompositeMask()
+        } else {
+            semanticMaskTask = Task { @MainActor in
+                await generateSemanticMask()
+            }
+        }
+    }
+
     private func resetSimpleSettings() {
         suppressParameterSync = true
         simpleSettings = .defaults
         parameters = simpleSettings.toFilterParameters()
+        filterOptions = simpleSettings.toFilterOptions(base: filterOptions)
         suppressParameterSync = false
+        if semanticRawMask != nil {
+            rebuildSemanticCompositeMask()
+        }
         scheduleFilterUpdate()
     }
     
@@ -375,14 +474,26 @@ struct EditorView: View {
         
         // Extract original frame
         if let originalFrame = await asset.extractFrame(at: cmTime) {
-            originalImage = originalFrame
+            fullResolutionImage = originalFrame
+            originalImage = processingImage(from: originalFrame)
             
-            // Apply filter to the frame with current filter options
+            if asset.mediaType == .video, filterOptions.enableSemanticDualPipeline {
+                await updateVideoSemanticMaskKeyframe(for: originalImage!, at: time)
+            }
+            
             isFiltering = true
+            if filterOptions.enableSemanticDualPipeline, semanticRawMask != nil {
+                rebuildSemanticCompositeMask()
+            }
             do {
                 let effectiveParams = parameters.withDepthCalculation()
-                let previewFrame = scaledPreviewImageIfNeeded(originalFrame)
-                let filtered = try await filterProcessor.processImage(previewFrame, parameters: effectiveParams, options: filterOptions)
+                let filtered = try await filterProcessor.processImage(
+                    originalImage!,
+                    parameters: effectiveParams,
+                    options: filterOptions,
+                    semanticMask: semanticRawMask,
+                    semanticCompositeMask: semanticFeatheredMask
+                )
                 correctedImage = filtered
                     depthAwareFallbackActive = filterProcessor.depthAwareFallbackActive
             } catch {
@@ -450,11 +561,14 @@ struct EditorView: View {
             progressMessage = "Extracting first frame..."
             let cmTime = CMTime(seconds: 0, preferredTimescale: 600)
             if let frame = await asset.extractFrame(at: cmTime) {
-                originalImage = frame
+                fullResolutionImage = frame
+                originalImage = processingImage(from: frame)
                 currentTime = 0
                 
-                // Apply filter to first frame
                 progressMessage = "Applying filter..."
+                if filterOptions.enableSemanticDualPipeline {
+                    await generateSemanticMask()
+                }
                 await applyFilter(with: parameters)
             } else {
                 error = .imageLoadFailed
@@ -467,16 +581,123 @@ struct EditorView: View {
             // For photos, use existing logic
             print("EditorView: Loading photo for asset \(asset.id)")
             let image = await asset.loadFullImage()
-            
-            originalImage = image
+            fullResolutionImage = image
+            originalImage = image.map { processingImage(from: $0) }
             isLoading = false
             
             if originalImage != nil {
+                if filterOptions.enableSemanticDualPipeline {
+                    await generateSemanticMask()
+                }
                 await applyFilter(with: parameters)
             } else {
                 print("EditorView: ERROR - Image is nil after loading")
                 error = .imageLoadFailed
             }
+        }
+    }
+    
+    @MainActor
+    private func generateSemanticMask() async {
+        semanticMaskTask?.cancel()
+        isGeneratingSemanticMask = true
+        semanticMaskOverlay = nil
+        semanticMaskStatus = nil
+        
+        let generation = loadGeneration
+        guard let maskInput = originalImage else {
+            isGeneratingSemanticMask = false
+            return
+        }
+        
+        defer {
+            if generation == loadGeneration {
+                isGeneratingSemanticMask = false
+            }
+        }
+        
+        do {
+            let result = try await SemanticMaskProvider.shared.generateMask(from: maskInput)
+            guard !Task.isCancelled, generation == loadGeneration else { return }
+            
+            semanticRawMask = result.mask
+            rebuildSemanticCompositeMask(source: maskInput)
+            let countLabel = result.source == .foregroundInstance
+                ? "\(result.instanceCount) subject(s)"
+                : result.source.statusLabel
+            semanticMaskStatus = "\(countLabel) · \(Int(result.generationTimeMs))ms"
+        } catch SemanticMaskError.noForegroundFound {
+            guard generation == loadGeneration else { return }
+            semanticMaskSmoother.reset()
+            semanticFeatheredMask = nil
+            semanticRawMask = nil
+            semanticMaskStatus = "Open water · background only"
+            print("SemanticMaskProvider: no foreground — background pipeline only")
+        } catch {
+            guard generation == loadGeneration else { return }
+            semanticFeatheredMask = nil
+            semanticRawMask = nil
+            semanticMaskStatus = "Mask analysis failed"
+            print("SemanticMaskProvider: \(error.localizedDescription)")
+        }
+    }
+
+    /// Regenerates Vision masks on a fixed interval during video scrub/playback, with EMA smoothing.
+    @MainActor
+    private func updateVideoSemanticMaskKeyframe(for image: UIImage, at time: Double) async {
+        let needsKeyframe = semanticRawMask == nil
+            || lastVideoMaskKeyframeTime < 0
+            || abs(time - lastVideoMaskKeyframeTime) >= videoMaskKeyframeInterval
+
+        guard needsKeyframe else { return }
+
+        do {
+            let result = try await SemanticMaskProvider.shared.generateMask(from: image)
+            guard image.cgImage != nil else { return }
+            let extent = CGRect(origin: .zero, size: image.pixelSize)
+            semanticRawMask = semanticMaskSmoother.integrate(newMask: result.mask, extent: extent)
+            lastVideoMaskKeyframeTime = time
+            rebuildSemanticCompositeMask(source: image)
+            let countLabel = result.source == .foregroundInstance
+                ? "\(result.instanceCount) subject(s)"
+                : result.source.statusLabel
+            semanticMaskStatus = "Video mask · \(countLabel) @ \(String(format: "%.1f", time))s"
+        } catch SemanticMaskError.noForegroundFound {
+            semanticMaskSmoother.reset()
+            semanticRawMask = nil
+            semanticFeatheredMask = nil
+            semanticMaskOverlay = nil
+            lastVideoMaskKeyframeTime = time
+            semanticMaskStatus = "Open water · background only"
+        } catch {
+            print("SemanticMaskProvider (video keyframe): \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private func rebuildSemanticCompositeMask(source image: UIImage? = nil) {
+        guard let rawMask = semanticRawMask else {
+            semanticMaskOverlay = nil
+            semanticFeatheredMask = nil
+            return
+        }
+        let maskInput = image ?? originalImage ?? fullResolutionImage
+        guard let maskInput, let ciSource = maskInput.ciImageForPipeline() else {
+            print("EditorView: unable to build mask overlay — missing pipeline image")
+            return
+        }
+
+        let composite = SemanticMaskProvider.compositeMask(
+            from: ciSource,
+            rawMask: rawMask,
+            refineMask: filterOptions.enableSemanticMaskRefinement
+        )
+        semanticFeatheredMask = composite
+        if showSemanticMaskOverlay {
+            semanticMaskOverlay = SemanticMaskProvider.shared.makeDebugOverlay(
+                source: maskInput,
+                mask: composite
+            )
         }
     }
     
@@ -489,68 +710,45 @@ struct EditorView: View {
         
         // Apply depth-based calculation if depth is set
         let effectiveParams = params.withDepthCalculation()
-        let filterInputImage = scaledPreviewImageIfNeeded(image)
-        lastFilterWasDownscaled = asset.mediaType == .photo && filterInputImage.size != image.size
+        let filterInputImage = image
+        lastFilterWasDownscaled = asset.mediaType == .photo
+            && fullResolutionImage != nil
+            && fullResolutionImage!.pixelSize != filterInputImage.pixelSize
         
-        // Show loading only for corrected image side
+        // Show loading only for corrected image side (no blocking progress sheet for preview)
         isFiltering = true
         error = nil
-
-        let showProgressForPhoto = asset.mediaType == .photo
-        let previousShowProgress = showProgress
-        if showProgressForPhoto && !showProgress {
-            showProgress = true
-            progressValue = 0.0
-            progressMessage = "Processing photo..."
-        }
 
         filterGeneration += 1
         let currentFilter = filterGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 45.0) {
             guard self.filterGeneration == currentFilter, self.isFiltering else { return }
-            print("EditorView: Filter timed out (\(self.progressMessage))")
+            print("EditorView: Filter timed out")
             self.filterGeneration += 1
             self.isFiltering = false
-            if showProgressForPhoto {
-                self.showProgress = false
-            }
             self.error = .filterProcessingFailed
         }
         defer {
             if self.filterGeneration == currentFilter {
                 self.filterGeneration += 1
             }
-            if showProgressForPhoto {
-                self.showProgress = previousShowProgress
-            }
             self.isFiltering = false
         }
         
+        if filterOptions.enableSemanticDualPipeline, semanticRawMask != nil {
+            rebuildSemanticCompositeMask()
+        }
+
         do {
-            let progressHandler: (@Sendable (String) -> Void)?
-            if showProgress {
-                progressHandler = { message in
-                    DispatchQueue.main.async {
-                        if self.showProgress {
-                            self.progressMessage = message
-                        }
-                    }
-                }
-            } else {
-                progressHandler = nil
-            }
-            
             let result = try await filterProcessor.processImage(
                 filterInputImage,
                 parameters: effectiveParams,
                 options: filterOptions,
-                progress: progressHandler
+                semanticMask: semanticRawMask,
+                semanticCompositeMask: semanticFeatheredMask
             )
             guard filterGeneration == currentFilter else { return }
             depthAwareFallbackActive = filterProcessor.depthAwareFallbackActive
-            if showProgressForPhoto {
-                showProgress = false
-            }
             
             // Validate the result image is actually valid
             if result.size.width > 0 && result.size.height > 0,
@@ -572,26 +770,13 @@ struct EditorView: View {
     }
 
     @MainActor
+    private func processingImage(from image: UIImage) -> UIImage {
+        image.normalizedUp(maxPixelDimension: 2048)
+    }
+
+    @MainActor
     private func scaledPreviewImageIfNeeded(_ image: UIImage) -> UIImage {
-        let maxDimension: CGFloat = 2048
-        let width = image.size.width
-        let height = image.size.height
-        let maxCurrent = max(width, height)
-        guard maxCurrent > maxDimension else {
-            return image
-        }
-        
-        let scale = maxDimension / maxCurrent
-        let newSize = CGSize(width: width * scale, height: height * scale)
-        let format = UIGraphicsImageRendererFormat.default()
-        format.scale = 1.0 // Ensure pixel dimensions match newSize
-        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
-        let scaledImage = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: newSize))
-        }
-        
-        print("EditorView: Downscaled preview from \(image.size) to \(newSize) (scale \(scaledImage.scale))")
-        return scaledImage
+        processingImage(from: image)
     }
 
     
@@ -601,18 +786,9 @@ struct EditorView: View {
             
             if asset.mediaType == .video {
                 // Video processing with progress indicators
-                
-                // Dismiss advanced panel if open
-                if showAdvancedControls {
-                    showAdvancedControls = false
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                }
-                
-                // Ensure progress sheet isn't already showing
                 if showProgress {
                     showProgress = false
-                    // Small delay to ensure sheet dismissal
-                    try? await Task.sleep(nanoseconds: 100_000_000) // 0.1 seconds
+                    try? await Task.sleep(nanoseconds: 100_000_000)
                 }
                 
                 showProgress = true
@@ -669,7 +845,7 @@ struct EditorView: View {
                 
                 do {
                     let effectiveParams = parameters.withDepthCalculation()
-                    if lastFilterWasDownscaled, let fullRes = originalImage {
+                    if lastFilterWasDownscaled, let fullRes = fullResolutionImage {
                         // Reprocess full-res for export quality
                         showProgress = true
                         progressValue = 0.0
@@ -683,10 +859,13 @@ struct EditorView: View {
                             }
                         }
                         
+                        let exportImage = processingImage(from: fullRes)
+                        
                         let fullResResult = try await filterProcessor.processImage(
-                            fullRes,
+                            exportImage,
                             parameters: effectiveParams,
                             options: filterOptions,
+                            semanticMask: semanticRawMask,
                             progress: progressHandler
                         )
                         progressMessage = "Saving to Photos..."

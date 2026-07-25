@@ -79,7 +79,7 @@ struct ErrorAlert: ViewModifier {
                     }
                 }
             }
-            .onChange(of: error) { newError in
+            .onChange(of: error) { _, newError in
                 isPresented = newError != nil
             }
     }
@@ -107,7 +107,7 @@ struct SuccessToast: View {
         }
         .opacity(isPresented ? 1 : 0)
         .animation(.easeInOut(duration: 0.3), value: isPresented)
-        .onChange(of: isPresented) { newValue in
+        .onChange(of: isPresented) { _, newValue in
             if newValue {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                     withAnimation {

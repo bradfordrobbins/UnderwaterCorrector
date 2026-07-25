@@ -25,6 +25,9 @@ struct FilterOptions: Equatable {
     var enableClarity: Bool = false
     var enableVignette: Bool = false
     var enableOpenWaterClarity: Bool = false
+    var enableSemanticDualPipeline: Bool = true
+    /// Carve lit water gaps (arm openings, hose loops) out of the Vision mask before compositing.
+    var enableSemanticMaskRefinement: Bool = true
     var debugGPU: Bool = false
     
     // Preview mode: show intermediate result after selected step

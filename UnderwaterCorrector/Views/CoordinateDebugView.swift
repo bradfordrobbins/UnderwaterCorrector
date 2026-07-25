@@ -79,7 +79,7 @@ struct CoordinateDebugView: View {
             .onAppear {
                 updateDebugInfo(geometry: geometry)
             }
-            .onChange(of: geometry.size) { _ in
+            .onChange(of: geometry.size) { _, _ in
                 updateDebugInfo(geometry: geometry)
             }
         }

@@ -142,7 +142,7 @@ class FilterProcessor {
         """
         // Initialize Smart Vibrance Kernel
         let vibranceKernelString = """
-            kernel vec4 smartUnderwaterVibrance(__sample currPixel, float boostAmount) {
+            kernel vec4 smartUnderwaterVibrance(__sample currPixel, float boostAmount, float waterAttenuation) {
                 vec3 rgb = currPixel.rgb;
                 float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
                 
@@ -162,11 +162,8 @@ class FilterProcessor {
                 float satProtection = smoothstep(0.55, 0.9, currentSat);
                 
                 // 3. CALCULATE SMART BOOST
-                // - Start with the requested boost amount
-                // - Reduce boost by 85% if it's water (keeps ocean deep blue)
-                // - Reduce boost if it's already highly saturated
                 float boostScale = 1.8;
-                float finalBoost = boostAmount * boostScale * (1.0 - (waterMask * 0.70)) * (1.0 - satProtection);
+                float finalBoost = boostAmount * boostScale * (1.0 - (waterMask * waterAttenuation)) * (1.0 - satProtection);
                 
                 // Apply the boost
                 vec3 finalColor = vec3(luma) + (chroma * (1.0 + finalBoost));
@@ -196,16 +193,25 @@ class FilterProcessor {
                 vec3 rgb = pixel.rgb;
                 float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
                 float maxRG = max(rgb.r, rgb.g);
-                float waterMask = smoothstep(0.02, 0.16, rgb.b - maxRG);
                 float sat = max(max(rgb.r, rgb.g), rgb.b) - min(min(rgb.r, rgb.g), rgb.b);
-                float subjectGuard = smoothstep(0.28, 0.62, sat);
+                float warmth = (rgb.r - rgb.b) + 0.35 * (rgb.g - rgb.b);
+
+                // Open water: blue-dominant OR cyan/green veiling (common after dehaze/WB).
+                float blueWater = smoothstep(0.02, 0.18, rgb.b - maxRG);
+                float cyanWater = smoothstep(0.03, 0.20, rgb.g - rgb.r) * (1.0 - smoothstep(0.30, 0.55, sat));
+                float waterMask = max(blueWater, cyanWater * 0.9);
+
+                float subjectGuard = max(
+                    smoothstep(0.24, 0.58, sat),
+                    smoothstep(0.06, 0.20, warmth)
+                );
                 float openWater = waterMask * (1.0 - subjectGuard) * clamp(strength, 0.0, 1.0);
-                
-                vec3 neutral = vec3(luma * 1.03, luma * 1.0, luma * 0.90);
+
+                vec3 neutral = vec3(luma * 1.02, luma * 0.99, luma * 0.92);
                 vec3 cleared = mix(rgb, neutral, openWater * 0.62);
                 float targetB = max(cleared.r, cleared.g) * 0.96;
                 cleared.b = mix(cleared.b, targetB, openWater * 0.55);
-                
+
                 return vec4(clamp(cleared, 0.0, 1.0), pixel.a);
             }
         """
@@ -240,6 +246,8 @@ class FilterProcessor {
         _ image: UIImage,
         parameters: FilterParameters,
         options: FilterOptions = .default,
+        semanticMask: CIImage? = nil,
+        semanticCompositeMask: CIImage? = nil,
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> UIImage {
         // Process on background thread
@@ -257,8 +265,10 @@ class FilterProcessor {
                 throw FilterError.invalidImage
             }
             
-            // Create CIImage from CGImage to preserve color space
-            let ciImage = CIImage(cgImage: cgImage)
+            let sourceColorSpace = cgImage.colorSpace
+                ?? CGColorSpace(name: CGColorSpace.displayP3)
+                ?? CGColorSpace(name: CGColorSpace.sRGB)!
+            let ciImage = CIImage(cgImage: cgImage, options: [.colorSpace: sourceColorSpace])
             
             // Store original extent - this is critical for proper rendering
             let originalExtent = ciImage.extent
@@ -306,157 +316,36 @@ class FilterProcessor {
             
             var claheHistogramStats: HistogramStats? = nil
             
-            // 0. Simple Denoise (Clean input)
-            // Always apply a very light denoise to stop noise from being treated as detail/depth
-            if let noiseReductionFilter = CIFilter(name: "CINoiseReduction") {
-                noiseReductionFilter.setValue(processedImage, forKey: kCIInputImageKey)
-                noiseReductionFilter.setValue(0.02 as NSNumber, forKey: "inputNoiseLevel") // Very low
-                noiseReductionFilter.setValue(0.40 as NSNumber, forKey: "inputSharpness")  // Keep edges sharp
-                if let output = noiseReductionFilter.outputImage {
-                    processedImage = output
+            if options.enableSemanticDualPipeline {
+                if let semanticMask, SemanticMaskProvider.maskContainsForeground(semanticMask) {
+                    report("Semantic dual pipeline")
+                    processedImage = processor.processSemanticDualPipeline(
+                        image: ciImage,
+                        parameters: parameters,
+                        options: options,
+                        mask: semanticMask,
+                        compositeMask: semanticCompositeMask,
+                        report: report,
+                        debugEnabled: debugEnabled
+                    )
+                } else {
+                    processedImage = processor.processOpenWaterOnly(
+                        image: ciImage,
+                        parameters: parameters,
+                        options: options,
+                        report: report,
+                        debugEnabled: debugEnabled
+                    )
                 }
-            }
-            
-            if options.enableNoiseReduction {
-                report("Noise reduction")
-                processedImage = processor.applyNoiseReduction(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-                if options.previewStep == .noiseReduction {
-                    return try convertToUIImage(processedImage)
-                }
-            }
-            
-            if options.enableDehazing {
-                report("Dehazing")
-                processedImage = processor.applyDehazing(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-                if options.previewStep == .dehazing {
-                    return try convertToUIImage(processedImage)
-                }
-            }
-            
-            if options.enableHighlightShadow {
-                report("Highlight/shadow")
-                processedImage = processor.applyHighlightShadowAdjust(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-            }
-            
-            // Combined Exposure Fusion + CLAHE in LAB space (single RGB↔LAB conversion)
-            if options.enableExposureFusion || options.enableCLAHE {
-                report("Exposure fusion/CLAHE")
-                processedImage = processor.applyExposureFusionAndCLAHEInLAB(
-                    processedImage,
+            } else {
+                report("Unified background pipeline (dual pipeline off)")
+                processedImage = processor.processOpenWaterOnly(
+                    image: ciImage,
                     parameters: parameters,
-                    histogramStatsOut: &claheHistogramStats,
-                    exposureFusionEnabled: options.enableExposureFusion,
-                    debugEnabled: debugEnabled,
-                    debugLog: debugEnabled ? report : nil
+                    options: options,
+                    report: report,
+                    debugEnabled: debugEnabled
                 )
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-                if options.previewStep == .exposureFusion || options.previewStep == .clahe {
-                    return try convertToUIImage(processedImage)
-                }
-            }
-            
-            if options.enableDepthAware {
-                report("Depth-aware correction")
-                processedImage = processor.applyDepthAwareCorrection(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-                if options.previewStep == .depthAware {
-                    return try convertToUIImage(processedImage)
-                }
-            }
-            
-            if options.enableWhiteBalance {
-                report("White balance")
-                processedImage = processor.applyWhiteBalance(processedImage, parameters: parameters, histogramStats: claheHistogramStats)
-                
-                // Apply Luminance Preservation after White Balance to restore brightness
-                // Capture the original luminance from before color correction (or even earlier)
-                // Using 'ciImage' which is the original input (post-denoise if enabled, but effectively original brightness)
-                report("Luminance recovery")
-                processedImage = processor.applyLuminancePreservation(original: ciImage, corrected: processedImage)
-                
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-                if options.previewStep == .whiteBalance {
-                    return try convertToUIImage(processedImage)
-                }
-            }
-            
-            // Saturation and Contrast are now handled by Exposure Fusion's finalLabMergeAndAdjust
-            // Keep these for backward compatibility but mark as deprecated
-            // They will be no-ops if Exposure Fusion is enabled
-            if options.enableSaturation {
-                // Apply Smart Vibrance after fusion to restore subject color pop
-                report("Saturation")
-                processedImage = processor.applySaturation(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-                if options.previewStep == .saturation {
-                    return try convertToUIImage(processedImage)
-                }
-            }
-            
-            if options.enableContrast {
-                // Only apply if Exposure Fusion is disabled (for backward compatibility)
-                if !options.enableExposureFusion {
-                    report("Contrast")
-                    processedImage = processor.applyContrast(processedImage, parameters: parameters)
-                    processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-                if options.previewStep == .contrast {
-                    return try convertToUIImage(processedImage)
-                }
-                }
-            }
-            
-            if options.enableGamma {
-                report("Gamma")
-                processedImage = processor.applyGamma(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-                if options.previewStep == .gamma {
-                    return try convertToUIImage(processedImage)
-                }
-            }
-            
-            if options.enableRGBMultipliers {
-                report("RGB multipliers")
-                processedImage = processor.applyRGBMultipliers(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-                if options.previewStep == .rgbMultipliers {
-                    return try convertToUIImage(processedImage)
-                }
-            }
-            
-            if options.enableSharpening {
-                report("Sharpening")
-                processedImage = processor.applySharpening(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-                if options.previewStep == .sharpening {
-                    return try convertToUIImage(processedImage)
-                }
-            }
-            
-            if options.enableVibrancy {
-                report("Vibrancy")
-                processedImage = processor.applyVibrance(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-            }
-            
-            if options.enableOpenWaterClarity {
-                report("Open water clarity")
-                processedImage = processor.applyOpenWaterClarity(processedImage)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-            }
-            
-            if options.enableClarity {
-                report("Clarity")
-                processedImage = processor.applyClarity(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
-            }
-            
-            if options.enableVignette {
-                report("Vignette")
-                processedImage = processor.applyVignette(processedImage, parameters: parameters)
-                processedImage = processor.ensureFiniteExtent(processedImage, fallback: originalExtent)
             }
             
             // Convert back to UIImage using original extent (not processedImage.extent which might be infinite)
@@ -572,7 +461,9 @@ class FilterProcessor {
     nonisolated func processCIImageForVideo(
         _ image: CIImage,
         parameters: FilterParameters,
-        options: FilterOptions = .default
+        options: FilterOptions = .default,
+        semanticMask: CIImage? = nil,
+        semanticCompositeMask: CIImage? = nil
     ) -> CIImage {
         let debugEnabled = options.debugGPU
         func report(_ message: String) {
@@ -580,43 +471,249 @@ class FilterProcessor {
                 print("FilterProcessor: \(message)")
             }
         }
-        
+
         let originalExtent = image.extent
         guard !originalExtent.isEmpty && !originalExtent.isInfinite else {
             return image
         }
-        
+
+        if options.enableSemanticDualPipeline {
+            if let semanticMask, SemanticMaskProvider.maskContainsForeground(semanticMask) {
+                report("Semantic dual pipeline (video frame)")
+                return processSemanticDualPipeline(
+                    image: image,
+                    parameters: parameters,
+                    options: options,
+                    mask: semanticMask,
+                    compositeMask: semanticCompositeMask,
+                    report: report,
+                    debugEnabled: debugEnabled
+                )
+            }
+            report("Open water (video frame)")
+            return processOpenWaterOnly(
+                image: image,
+                parameters: parameters,
+                options: options,
+                report: report,
+                debugEnabled: debugEnabled
+            )
+        }
+
+        report("Unified background pipeline (dual pipeline off, video)")
+        return processOpenWaterOnly(
+            image: image,
+            parameters: parameters,
+            options: options,
+            report: report,
+            debugEnabled: debugEnabled
+        )
+    }
+
+    /// Full-frame background path (dual pipeline off, or dual on with no subject).
+    nonisolated private func processOpenWaterOnly(
+        image: CIImage,
+        parameters: FilterParameters,
+        options: FilterOptions,
+        report: @escaping (String) -> Void,
+        debugEnabled: Bool
+    ) -> CIImage {
+        let extent = image.extent
+        var result = processOpenWaterBackground(
+            image: image,
+            parameters: parameters,
+            options: options,
+            report: report,
+            debugEnabled: debugEnabled
+        )
+        .cropped(to: extent)
+        result = applySharedPolish(
+            to: result,
+            parameters: parameters,
+            options: options,
+            originalExtent: extent,
+            report: report
+        )
+        return ensureFiniteExtent(result, fallback: extent)
+    }
+
+    /// Open-water path: conservative WB, light dehaze, tone, blue/aqua HSL, mild gamma (no RGB crush / exposure lift).
+    nonisolated private func processOpenWaterBackground(
+        image: CIImage,
+        parameters: FilterParameters,
+        options: FilterOptions,
+        report: @escaping (String) -> Void,
+        debugEnabled: Bool
+    ) -> CIImage {
+        let originalExtent = image.extent
+        var processed = image
+        let toneParams = BackgroundParameters.from(parameters)
+
+        if options.enableWhiteBalance {
+            report("Background color LUT (depth + water type + temp/tint)")
+            processed = UnderwaterBackgroundLUT.apply(to: processed, parameters: parameters)
+            processed = ensureFiniteExtent(processed, fallback: originalExtent)
+        }
+
+        if parameters.backgroundDehazeIntensity > 0.01 {
+            report("Background dehaze")
+            var dehazeParams = parameters
+            dehazeParams.dehazingIntensity = parameters.backgroundDehazeIntensity
+            processed = applyDehazing(processed, parameters: dehazeParams)
+            processed = ensureFiniteExtent(processed, fallback: originalExtent)
+        }
+
+        report("Background tone (shadow / contrast)")
+        processed = SemanticBackgroundPipeline.applyTone(to: processed, params: toneParams)
+        processed = ensureFiniteExtent(processed, fallback: originalExtent)
+
+        if options.enableGamma {
+            report("Background gamma")
+            processed = applyGamma(processed, parameters: parameters)
+            processed = ensureFiniteExtent(processed, fallback: originalExtent)
+        }
+
+        return ensureFiniteExtent(processed, fallback: originalExtent)
+    }
+
+    nonisolated private func processSemanticDualPipeline(
+        image: CIImage,
+        parameters: FilterParameters,
+        options: FilterOptions,
+        mask: CIImage,
+        compositeMask: CIImage? = nil,
+        report: @escaping (String) -> Void,
+        debugEnabled: Bool
+    ) -> CIImage {
+        let extent = image.extent
+        let alignedMask = alignSemanticMask(mask, to: extent)
+        let source = image
+
+        report("Background open-water pipeline")
+        let background = processOpenWaterBackground(
+            image: source,
+            parameters: parameters,
+            options: options,
+            report: report,
+            debugEnabled: debugEnabled
+        )
+        .cropped(to: extent)
+
+        report("Foreground direct-drive pipeline")
+        let directDrive = DirectDriveParameters.from(parameters)
+        let foreground = SemanticForegroundPipeline.apply(to: source, params: directDrive)
+            .cropped(to: extent)
+
+        report("Compositing with Vision mask")
+        let blendMask: CIImage
+        if let compositeMask {
+            blendMask = alignSemanticMask(compositeMask, to: extent)
+        } else {
+            blendMask = SemanticMaskProvider.compositeMask(
+                from: source,
+                rawMask: alignedMask,
+                refineMask: options.enableSemanticMaskRefinement
+            )
+        }
+        var result = compositeWithMask(
+            foreground: foreground,
+            background: background,
+            mask: blendMask,
+            extent: extent
+        )
+        result = applySharedPolish(
+            to: result,
+            parameters: parameters,
+            options: options,
+            originalExtent: extent,
+            report: report
+        )
+        return ensureFiniteExtent(result, fallback: extent)
+    }
+
+    nonisolated private func alignSemanticMask(_ mask: CIImage, to extent: CGRect) -> CIImage {
+        SemanticMaskProvider.scaleMask(mask, to: extent.size)
+    }
+
+    nonisolated private func compositeWithMask(
+        foreground: CIImage,
+        background: CIImage,
+        mask: CIImage,
+        extent: CGRect
+    ) -> CIImage {
+        let blend = CIFilter.blendWithMask()
+        blend.inputImage = foreground.cropped(to: extent)
+        blend.backgroundImage = background.cropped(to: extent)
+        blend.maskImage = mask.cropped(to: extent)
+        return blend.outputImage?.cropped(to: extent) ?? foreground
+    }
+
+    nonisolated private func applySharedPolish(
+        to image: CIImage,
+        parameters: FilterParameters,
+        options: FilterOptions,
+        originalExtent: CGRect,
+        report: (String) -> Void
+    ) -> CIImage {
+        var processedImage = image
+
+        if options.enableSharpening {
+            report("Sharpening")
+            processedImage = applySharpening(processedImage, parameters: parameters)
+            processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
+        }
+
+        if options.enableClarity {
+            report("Clarity")
+            processedImage = applyClarity(processedImage, parameters: parameters)
+            processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
+        }
+
+        if options.enableVignette {
+            report("Vignette")
+            processedImage = applyVignette(processedImage, parameters: parameters)
+            processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
+        }
+
+        return processedImage
+    }
+
+    nonisolated private func runPipelineStages(
+        on image: CIImage,
+        parameters: FilterParameters,
+        options: FilterOptions,
+        originalForLuminance: CIImage,
+        depthAwareMode: DepthAwareMode,
+        vibranceIgnoresWater: Bool,
+        report: @escaping (String) -> Void,
+        debugEnabled: Bool
+    ) -> CIImage {
+        let originalExtent = image.extent
+        guard !originalExtent.isEmpty && !originalExtent.isInfinite else {
+            return image
+        }
+
         var processedImage = image
         var claheHistogramStats: HistogramStats? = nil
-        
-        // 0. Simple Denoise (Clean input)
-        if let noiseReductionFilter = CIFilter(name: "CINoiseReduction") {
-            noiseReductionFilter.setValue(processedImage, forKey: kCIInputImageKey)
-            noiseReductionFilter.setValue(0.02 as NSNumber, forKey: "inputNoiseLevel") // Very low
-            noiseReductionFilter.setValue(0.40 as NSNumber, forKey: "inputSharpness")  // Keep edges sharp
-            if let output = noiseReductionFilter.outputImage {
-                processedImage = output
-            }
-        }
-        
-        if options.enableNoiseReduction {
+
+        if shouldApplyNoiseReduction(options: options, parameters: parameters) {
             report("Noise reduction")
             processedImage = applyNoiseReduction(processedImage, parameters: parameters)
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
-        if options.enableDehazing {
+
+        if options.enableDehazing, parameters.dehazingIntensity > 0.01 {
             report("Dehazing")
             processedImage = applyDehazing(processedImage, parameters: parameters)
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
+
         if options.enableHighlightShadow {
             report("Highlight/shadow")
             processedImage = applyHighlightShadowAdjust(processedImage, parameters: parameters)
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
+
         if options.enableExposureFusion || options.enableCLAHE {
             report("Exposure fusion/CLAHE")
             processedImage = applyExposureFusionAndCLAHEInLAB(
@@ -629,77 +726,73 @@ class FilterProcessor {
             )
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
+
         if options.enableDepthAware {
             report("Depth-aware correction")
-            processedImage = applyDepthAwareCorrection(processedImage, parameters: parameters)
+            processedImage = applyDepthAwareCorrection(
+                processedImage,
+                parameters: parameters,
+                mode: depthAwareMode
+            )
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
+
         if options.enableWhiteBalance {
             report("White balance")
-            processedImage = applyWhiteBalance(processedImage, parameters: parameters, histogramStats: claheHistogramStats)
-            
+            processedImage = applyWhiteBalance(
+                processedImage,
+                parameters: parameters,
+                histogramStats: claheHistogramStats
+            )
+
             report("Luminance recovery")
-            processedImage = applyLuminancePreservation(original: image, corrected: processedImage)
-            
+            processedImage = applyLuminancePreservation(
+                original: originalForLuminance,
+                corrected: processedImage
+            )
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
+
         if options.enableSaturation {
             report("Saturation")
-            processedImage = applySaturation(processedImage, parameters: parameters)
+            processedImage = applySaturation(
+                processedImage,
+                parameters: parameters,
+                ignoreWaterAttenuation: vibranceIgnoresWater
+            )
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
+
         if options.enableContrast && !options.enableExposureFusion {
             report("Contrast")
             processedImage = applyContrast(processedImage, parameters: parameters)
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
+
         if options.enableGamma {
             report("Gamma")
             processedImage = applyGamma(processedImage, parameters: parameters)
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
+
         if options.enableRGBMultipliers {
             report("RGB multipliers")
             processedImage = applyRGBMultipliers(processedImage, parameters: parameters)
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
-        if options.enableSharpening {
-            report("Sharpening")
-            processedImage = applySharpening(processedImage, parameters: parameters)
-            processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
-        }
-        
+
         if options.enableVibrancy {
             report("Vibrancy")
             processedImage = applyVibrance(processedImage, parameters: parameters)
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
+
         if options.enableOpenWaterClarity {
             report("Open water clarity")
             processedImage = applyOpenWaterClarity(processedImage)
             processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
         }
-        
-        if options.enableClarity {
-            report("Clarity")
-            processedImage = applyClarity(processedImage, parameters: parameters)
-            processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
-        }
-        
-        if options.enableVignette {
-            report("Vignette")
-            processedImage = applyVignette(processedImage, parameters: parameters)
-            processedImage = ensureFiniteExtent(processedImage, fallback: originalExtent)
-        }
-        
+
         return ensureFiniteExtent(processedImage, fallback: originalExtent)
     }
     
@@ -709,9 +802,17 @@ class FilterProcessor {
     }
     
     // MARK: - Advanced Filter Methods
+
+    nonisolated private func shouldApplyNoiseReduction(
+        options: FilterOptions,
+        parameters: FilterParameters
+    ) -> Bool {
+        options.enableNoiseReduction || parameters.noiseReduction > 0.5
+    }
     
     nonisolated private func applyNoiseReduction(_ image: CIImage, parameters: FilterParameters) -> CIImage {
-        let strength = parameters.noiseReduction / 100.0
+        let sliderStrength = parameters.noiseReduction / 100.0
+        let strength = sliderStrength > 0.001 ? sliderStrength : 0.22
         return applyGuidedFilter(image, denoiseStrength: strength, sharpenStrength: 0.0)
     }
     
@@ -1111,7 +1212,11 @@ class FilterProcessor {
     
     // MARK: - Filter Methods
     
-    nonisolated private func applyDepthAwareCorrection(_ image: CIImage, parameters: FilterParameters) -> CIImage {
+    nonisolated private func applyDepthAwareCorrection(
+        _ image: CIImage,
+        parameters: FilterParameters,
+        mode: DepthAwareMode = .legacyHeuristic
+    ) -> CIImage {
         // Clamp and validate parameters before processing
         let clampedDepthStrength = max(0.0, min(100.0, parameters.depthStrength))
         let clampedAutoStrength = max(0.0, min(100.0, parameters.autoStrength))
@@ -1130,8 +1235,7 @@ class FilterProcessor {
             return image
         }
         
-        // Use Metal kernel for depth-aware correction
-        guard let kernel = DepthAwareFilter.kernel else {
+        guard let kernel = DepthAwareFilter.kernel(for: mode) else {
             print("FilterProcessor: DepthAwareFilter kernel unavailable")
             return image
         }
@@ -1193,10 +1297,9 @@ class FilterProcessor {
         if abs(tempFactor) > 0.001 {
             if let tempFilter = CIFilter(name: "CITemperatureAndTint") {
                 tempFilter.setValue(result, forKey: kCIInputImageKey)
-                // 6500K is neutral.
-                // If temp > 100, we want Warmer (Lower K visually, but CoreImage logic varies)
-                // Standard mapping: Temp > 100 adds Yellow.
-                let targetNeutral = 6500.0 + (Double(tempFactor) * 3000.0)
+                // 6500K is neutral. Temp > 100 = warm correction (counter blue water at depth).
+                // Lower target K warms the image; higher K was incorrectly cooling water when depth increased.
+                let targetNeutral = 6500.0 - (Double(tempFactor) * 3000.0)
                 tempFilter.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
                 tempFilter.setValue(CIVector(x: CGFloat(targetNeutral), y: 0), forKey: "inputTargetNeutral")
                 
@@ -1411,7 +1514,11 @@ class FilterProcessor {
         return (red: red, green: green, blue: blue)
     }
     
-    nonisolated private func applySaturation(_ image: CIImage, parameters: FilterParameters) -> CIImage {
+    nonisolated private func applySaturation(
+        _ image: CIImage,
+        parameters: FilterParameters,
+        ignoreWaterAttenuation: Bool = false
+    ) -> CIImage {
         guard parameters.saturation != 100.0 else {
             return image
         }
@@ -1427,8 +1534,9 @@ class FilterProcessor {
         
         // Convert the 100-200 slider scale to a 0.0 - 1.0 boost multiplier
         let boostAmount = Float(max(0.0, parameters.saturation - 100.0) / 100.0)
+        let waterAttenuation = ignoreWaterAttenuation ? Float(0.0) : Float(0.70)
         
-        let output = kernel.apply(extent: image.extent, arguments: [image, boostAmount]) ?? image
+        let output = kernel.apply(extent: image.extent, arguments: [image, boostAmount, waterAttenuation]) ?? image
         print("FilterProcessor: Smart Vibrance applied (boost: \(boostAmount))")
         return output
     }
@@ -1533,6 +1641,33 @@ class FilterProcessor {
         return resultCIImage
     }
     
+    /// Depth-curve brightness (brightnessAmount 110–125). Kept mild so water stays blue, not flat grey.
+    nonisolated private func applyBackgroundExposureLift(_ image: CIImage, parameters: FilterParameters) -> CIImage {
+        let normalized = parameters.brightnessAmount / 100.0
+        guard abs(normalized - 1.0) > 0.02 else { return image }
+
+        let controls = CIFilter.colorControls()
+        controls.inputImage = image
+        controls.brightness = Float(min(0.14, max(0, (normalized - 1.0) * 0.28)))
+        controls.contrast = 1.0
+        controls.saturation = 1.0
+        return controls.outputImage ?? image
+    }
+
+    /// Softer than full-depth RGB — keeps natural blue water after WB (full multipliers looked muddy/grey).
+    nonisolated private func applyBackgroundRGBCompensation(_ image: CIImage, parameters: FilterParameters) -> CIImage {
+        func softened(_ multiplier: Double, weight: Double) -> Double {
+            1.0 + (multiplier - 1.0) * weight
+        }
+        return applyColorMatrix(
+            image,
+            redMultiplier: softened(parameters.redMultiplier, weight: 0.55),
+            greenMultiplier: softened(parameters.greenMultiplier, weight: 0.45),
+            blueMultiplier: softened(parameters.blueMultiplier, weight: 0.25),
+            shadowProtect: true
+        )
+    }
+
     nonisolated private func applyGamma(_ image: CIImage, parameters: FilterParameters) -> CIImage {
         guard parameters.gamma != 100 else {
             return image

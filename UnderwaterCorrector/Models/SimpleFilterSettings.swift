@@ -2,51 +2,38 @@
 //  SimpleFilterSettings.swift
 //  UnderwaterCorrector
 //
-//  Simple UI controls mapped onto the full underwater pipeline (EF/CLAHE/dehaze + RGB polish).
-//  Depth curve drives color/structure; polish defaults stay conservative to avoid halos.
+//  Dual-pipeline UI settings mapped to background + foreground Core Image paths.
 //
 
 import Foundation
 
-/// Conservative post-LAB polish (Mjölnir-style controls that often cause halos underwater).
 enum UnderwaterPolishDefaults {
     static let shadowAmount: Double = 0.28
     static let highlightAmount: Double = 0.50
-    static let highlightShadowRadius: Double = 10.0
-    static let clarity: Double = 0.0
-    static let sharpenStrength: Double = 0.0
-    static let vignetteIntensity: Double = 0.0
-    static let vignetteRadius: Double = 1.0
 }
 
 struct SimpleFilterSettings: Equatable {
-    var depth: Double = 20.0
+    var depth: Double = 40.0
     var waterProfile: FilterParameters.WaterProfile = .caribbeanWarm
     
-    var dehazingIntensity: Double = 50.0
-    var exposureFusionStrength: Double = 55.0
-    var claheStrength: Double = 30.0
-    
-    var shadowAmount: Double = UnderwaterPolishDefaults.shadowAmount
-    var highlightAmount: Double = UnderwaterPolishDefaults.highlightAmount
-    var highlightShadowRadius: Double = UnderwaterPolishDefaults.highlightShadowRadius
-    
-    var openWaterClarityEnabled: Bool = false
-    var colorAdjustEnabled: Bool = true
-    var optionalPolishEnabled: Bool = false
     var temperature: Double = 6500.0
     var tint: Double = 0.0
-    var boostRed: Double = 1.2
-    var boostGreen: Double = 1.0
-    var boostBlue: Double = 0.95
-    var vibrancy: Double = 0.10
     
-    var clarity: Double = UnderwaterPolishDefaults.clarity
-    var sharpenStrength: Double = UnderwaterPolishDefaults.sharpenStrength
-    var vignetteIntensity: Double = UnderwaterPolishDefaults.vignetteIntensity
-    var vignetteRadius: Double = UnderwaterPolishDefaults.vignetteRadius
+    // Background pipeline (open water)
+    var backgroundShadowAmount: Double = 0.0
+    var backgroundHighlightAmount: Double = 0.40
+    var backgroundContrast: Double = 1.05
+    /// Blue/cyan saturation on water (not global image saturation).
+    var backgroundSaturation: Double = 1.04
     
-    static let defaults = SimpleFilterSettings.fromDepth(20.0, profile: .caribbeanWarm)
+    // Foreground pipeline (subjects)
+    var shadowAmount: Double = UnderwaterPolishDefaults.shadowAmount
+    var highlightAmount: Double = UnderwaterPolishDefaults.highlightAmount
+    var foregroundContrast: Double = 108.0
+    var foregroundSaturation: Double = 1.15
+    var foregroundSharpenIntensity: Double = 0.5
+    
+    static let defaults = SimpleFilterSettings.fromDepth(40.0, profile: .caribbeanWarm)
     
     static func fromDepth(_ depth: Double, profile: FilterParameters.WaterProfile) -> SimpleFilterSettings {
         var settings = SimpleFilterSettings()
@@ -55,113 +42,109 @@ struct SimpleFilterSettings: Equatable {
         settings.syncFromDepthCurve()
         return settings
     }
+
+    /// Background column defaults from `UnderwaterDepthCurves.background`.
+    static func backgroundToneFromDepth(
+        _ depth: Double,
+        profile: FilterParameters.WaterProfile
+    ) -> (shadow: Double, highlight: Double, contrast: Double, saturation: Double) {
+        let tone = UnderwaterDepthCurves.background(at: depth, profile: profile)
+        return (tone.shadow, tone.highlight, tone.contrast, tone.blueSaturation)
+    }
+
+    /// Foreground column defaults from `UnderwaterDepthCurves.foreground`.
+    static func foregroundToneFromDepth(
+        _ depth: Double,
+        profile: FilterParameters.WaterProfile
+    ) -> (shadow: Double, highlight: Double, contrast: Double, saturation: Double) {
+        let tone = UnderwaterDepthCurves.foreground(at: depth, profile: profile)
+        return (tone.shadow, tone.highlight, tone.contrast, tone.saturation)
+    }
     
     static func from(_ parameters: FilterParameters) -> SimpleFilterSettings {
-        let depthValue = parameters.depth ?? 20.0
-        let polishActive = parameters.clarity > 1.0
-            || parameters.sharpening > 1.0
-            || abs(parameters.vignetteIntensity) > 0.001
-        
+        let depthValue = parameters.depth ?? 40.0
         return SimpleFilterSettings(
             depth: depthValue,
             waterProfile: parameters.waterProfile,
-            dehazingIntensity: parameters.dehazingIntensity,
-            exposureFusionStrength: parameters.exposureFusionStrength,
-            claheStrength: parameters.claheStrength,
-            shadowAmount: parameters.shadowAmount,
-            highlightAmount: parameters.highlightAmount,
-            highlightShadowRadius: parameters.highlightShadowRadius,
-            openWaterClarityEnabled: parameters.openWaterClarityEnabled,
-            colorAdjustEnabled: true,
-            optionalPolishEnabled: polishActive,
             temperature: kelvin(fromWBTemp: parameters.whiteBalanceTemp),
             tint: parameters.whiteBalanceTint - 100.0,
-            boostRed: parameters.redMultiplier,
-            boostGreen: parameters.greenMultiplier,
-            boostBlue: parameters.blueMultiplier,
-            vibrancy: parameters.vibrancy,
-            clarity: parameters.clarity,
-            sharpenStrength: parameters.sharpening / 50.0,
-            vignetteIntensity: parameters.vignetteIntensity,
-            vignetteRadius: parameters.vignetteRadius
+            backgroundShadowAmount: parameters.backgroundShadowAmount,
+            backgroundHighlightAmount: parameters.backgroundHighlightAmount,
+            backgroundContrast: parameters.backgroundContrastScale,
+            backgroundSaturation: parameters.backgroundSaturationScale,
+            shadowAmount: parameters.shadowAmount,
+            highlightAmount: parameters.highlightAmount,
+            foregroundContrast: parameters.contrast,
+            foregroundSaturation: parameters.foregroundSaturationScale,
+            foregroundSharpenIntensity: parameters.foregroundSharpenIntensity
         )
     }
     
-    /// Refresh from depth curve (color + structure). Polish uses conservative defaults unless optional polish is on.
+    /// Depth → water WB/tint + split background/foreground tone curves.
     mutating func syncFromDepthCurve() {
-        let params = FilterParameters.calculateParametersFromDepth(depth, profile: waterProfile)
-        
-        dehazingIntensity = params.dehazingIntensity
-        exposureFusionStrength = min(75.0, params.exposureFusionStrength + 5.0)
-        claheStrength = params.claheStrength
-        
-        temperature = Self.kelvin(fromWBTemp: params.whiteBalanceTemp)
-        tint = params.whiteBalanceTint - 100.0
-        boostRed = params.redMultiplier
-        boostGreen = params.greenMultiplier
-        boostBlue = params.blueMultiplier
-        
-        let satBoost = (params.saturation - 100.0) / 100.0
-        vibrancy = min(0.25, max(0.04, satBoost * 0.15))
-        
-        applyConservativePolishDefaults()
-    }
-    
-    mutating func applyConservativePolishDefaults() {
-        shadowAmount = UnderwaterPolishDefaults.shadowAmount
-        highlightAmount = UnderwaterPolishDefaults.highlightAmount
-        highlightShadowRadius = UnderwaterPolishDefaults.highlightShadowRadius
-        if !optionalPolishEnabled {
-            clarity = UnderwaterPolishDefaults.clarity
-            sharpenStrength = UnderwaterPolishDefaults.sharpenStrength
-            vignetteIntensity = UnderwaterPolishDefaults.vignetteIntensity
-            vignetteRadius = UnderwaterPolishDefaults.vignetteRadius
-        }
+        let waterWB = UnderwaterDepthCurves.backgroundWhiteBalance(at: depth, profile: waterProfile)
+        temperature = Self.kelvin(fromWBTemp: waterWB.temp)
+        tint = waterWB.tint - 100.0
+
+        let background = UnderwaterDepthCurves.background(at: depth, profile: waterProfile)
+        backgroundShadowAmount = background.shadow
+        backgroundHighlightAmount = background.highlight
+        backgroundContrast = background.contrast
+        backgroundSaturation = background.blueSaturation
+
+        let foreground = UnderwaterDepthCurves.foreground(at: depth, profile: waterProfile)
+        shadowAmount = foreground.shadow
+        highlightAmount = foreground.highlight
+        foregroundContrast = foreground.contrast
+        foregroundSaturation = foreground.saturation
     }
     
     func toFilterParameters() -> FilterParameters {
         var params = FilterParameters.calculateParametersFromDepth(depth, profile: waterProfile)
         
-        params.dehazingIntensity = dehazingIntensity
-        params.exposureFusionStrength = exposureFusionStrength
-        params.claheStrength = claheStrength
-        params.openWaterClarityEnabled = openWaterClarityEnabled
+        params.dehazingIntensity = 0
+        params.exposureFusionStrength = 0
+        params.claheStrength = 0
+        params.openWaterClarityEnabled = false
+        
+        params.whiteBalanceTemp = Self.wbTemp(fromKelvin: temperature)
+        params.whiteBalanceTint = 100.0 + tint
+        
+        params.backgroundShadowAmount = backgroundShadowAmount
+        params.backgroundHighlightAmount = backgroundHighlightAmount
+        params.backgroundContrastScale = backgroundContrast
+        params.backgroundSaturationScale = backgroundSaturation
+
+        let backgroundCurve = UnderwaterDepthCurves.background(at: depth, profile: waterProfile)
+        params.backgroundDehazeIntensity = backgroundCurve.dehazePercent
+        params.backgroundBlueLuminanceScale = backgroundCurve.blueLuminance
         
         params.shadowAmount = shadowAmount
         params.highlightAmount = highlightAmount
-        params.highlightShadowRadius = highlightShadowRadius
+        params.highlightShadowRadius = 0
+        params.contrast = foregroundContrast
+        params.foregroundSaturationScale = foregroundSaturation
+        params.foregroundSharpenIntensity = foregroundSharpenIntensity
         
-        if colorAdjustEnabled {
-            params.whiteBalanceTemp = Self.wbTemp(fromKelvin: temperature)
-            params.whiteBalanceTint = 100.0 + tint
-            params.redMultiplier = boostRed
-            params.greenMultiplier = boostGreen
-            params.blueMultiplier = boostBlue
-            params.vibrancy = vibrancy
-            params.clarity = optionalPolishEnabled ? clarity : 0
-            params.sharpening = optionalPolishEnabled ? (sharpenStrength * 50.0) : 0
-            params.vignetteIntensity = optionalPolishEnabled ? vignetteIntensity : 0
-            params.vignetteRadius = vignetteRadius
-        } else {
-            params.vibrancy = 0
-            params.clarity = 0
-            params.sharpening = 0
-            params.vignetteIntensity = 0
-        }
+        params.clarity = 0
+        params.sharpening = 0
+        params.vignetteIntensity = 0
         
         return params.validated()
     }
     
     func toFilterOptions(base: FilterOptions = .default) -> FilterOptions {
         var options = base
-        options.enableClarity = optionalPolishEnabled && clarity > 1.0
-        options.enableSharpening = optionalPolishEnabled && sharpenStrength > 0.02
-        options.enableVignette = optionalPolishEnabled && abs(vignetteIntensity) > 0.001
-        options.enableHighlightShadow = highlightShadowRadius > 0.5
-        options.enableOpenWaterClarity = openWaterClarityEnabled
+        options.enableClarity = false
+        options.enableSharpening = false
+        options.enableVignette = false
+        options.enableOpenWaterClarity = false
+        options.enableRGBMultipliers = false
+        options.enableDehazing = false
         return options
     }
     
+    /// Display Kelvin (Lightroom-style): lower K = cooler/bluer water, higher K = warmer/less blue.
     static func kelvin(fromWBTemp wbTemp: Double) -> Double {
         let tempFactor = (wbTemp - 100.0) / 100.0
         return 6500.0 + tempFactor * 3000.0

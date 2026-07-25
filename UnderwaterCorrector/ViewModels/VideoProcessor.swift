@@ -265,7 +265,6 @@ class VideoProcessor: ObservableObject {
                     continue
                 }
                 
-                // Create CIImage from pixel buffer
                 let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
                 
                 // Scale input to output size if needed
@@ -300,11 +299,15 @@ class VideoProcessor: ObservableObject {
                 }
                 
                 frameCount += 1
-                
+                let frameIndex = frameCount
+
                 // Update progress every 10 frames to reduce overhead
-                if frameCount % 10 == 0 || frameCount == 1 {
-                    let progress = Double(frameCount) / Double(max(totalFrames, 1))
-                    await MainActor.run { onProgress(progress, "Processing frame \(frameCount)/\(totalFrames)") }
+                if frameIndex % 10 == 0 || frameIndex == 1 {
+                    await Self.reportFrameProgress(
+                        frameIndex: frameIndex,
+                        frameTotal: totalFrames,
+                        onProgress: onProgress
+                    )
                 }
             } else {
                 break
@@ -423,6 +426,18 @@ class VideoProcessor: ObservableObject {
         }
         
         return output ?? image
+    }
+
+    private static func reportFrameProgress(
+        frameIndex: Int,
+        frameTotal: Int,
+        onProgress: @escaping (Double, String) -> Void
+    ) async {
+        let progress = Double(frameIndex) / Double(max(frameTotal, 1))
+        let message = "Processing frame \(frameIndex)/\(frameTotal)"
+        await MainActor.run {
+            onProgress(progress, message)
+        }
     }
 }
 

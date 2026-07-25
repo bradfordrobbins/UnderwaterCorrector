@@ -565,9 +565,24 @@ struct ControlPanelView: View {
                 )
             }
             
-            // Debugging Section
-            Section(header: Text("Debugging"), 
-                    footer: Text("Control which filter steps are applied and preview intermediate results")) {
+            Section(header: Text("Semantic Pipeline"),
+                    footer: Text("Background: mild denoise + water white balance + gentle contrast. Foreground: depth red boost, shadow lift, subject sharpen. Mask feather: 2px.")) {
+                Toggle("Dual Pipeline (Vision Mask)", isOn: $filterOptions.enableSemanticDualPipeline)
+                Toggle("Mask Refinement (Water Gaps)", isOn: $filterOptions.enableSemanticMaskRefinement)
+                    .disabled(!filterOptions.enableSemanticDualPipeline)
+            }
+            
+            // Debugging Section — legacy pipeline only (dual pipeline ignores these toggles)
+            Section(header: Text("Debugging (legacy pipeline)"),
+                    footer: Text(filterOptions.enableSemanticDualPipeline
+                        ? "Dual Pipeline is ON: correction uses the background + subject Core Image paths only. Turn off Dual Pipeline above to use these step toggles."
+                        : "Applies when Dual Pipeline is off. Sliders in Filter Parameters still drive depth, water temp/tint, and subject tone in dual mode.")) {
+                
+                if filterOptions.enableSemanticDualPipeline {
+                    Label("Step toggles inactive while Dual Pipeline is enabled", systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 
                 // Preview step selector
                 Picker("Preview After Step", selection: $filterOptions.previewStep) {
@@ -576,17 +591,25 @@ struct ControlPanelView: View {
                         Text(step.rawValue).tag(step as FilterOptions.PreviewStep?)
                     }
                 }
+                .disabled(filterOptions.enableSemanticDualPipeline)
                 
                 // Enable/disable toggles (ordered to match filter execution sequence)
-                // Note: Saturation, Contrast, and Gamma are handled by Exposure Fusion's finalLabMergeAndAdjust
                 Toggle("Noise Reduction", isOn: $filterOptions.enableNoiseReduction)
+                    .disabled(filterOptions.enableSemanticDualPipeline)
                 Toggle("Dehazing", isOn: $filterOptions.enableDehazing)
+                    .disabled(filterOptions.enableSemanticDualPipeline)
                 Toggle("Exposure Fusion", isOn: $filterOptions.enableExposureFusion)
+                    .disabled(filterOptions.enableSemanticDualPipeline)
                 Toggle("CLAHE", isOn: $filterOptions.enableCLAHE)
+                    .disabled(filterOptions.enableSemanticDualPipeline)
                 Toggle("Depth-Aware Correction", isOn: $filterOptions.enableDepthAware)
+                    .disabled(filterOptions.enableSemanticDualPipeline)
                 Toggle("White Balance", isOn: $filterOptions.enableWhiteBalance)
+                    .disabled(filterOptions.enableSemanticDualPipeline)
                 Toggle("RGB Multipliers", isOn: $filterOptions.enableRGBMultipliers)
+                    .disabled(filterOptions.enableSemanticDualPipeline)
                 Toggle("Sharpening", isOn: $filterOptions.enableSharpening)
+                    .disabled(filterOptions.enableSemanticDualPipeline)
                 
                 // Quick actions
                 Button("Enable All Steps") {
@@ -600,6 +623,7 @@ struct ControlPanelView: View {
                     filterOptions.enableSharpening = true
                 }
                 .buttonStyle(.bordered)
+                .disabled(filterOptions.enableSemanticDualPipeline)
                 
                 Button("Disable All Steps") {
                     filterOptions.enableNoiseReduction = false
@@ -612,6 +636,7 @@ struct ControlPanelView: View {
                     filterOptions.enableSharpening = false
                 }
                 .buttonStyle(.bordered)
+                .disabled(filterOptions.enableSemanticDualPipeline)
             }
             
             // Action Buttons Section

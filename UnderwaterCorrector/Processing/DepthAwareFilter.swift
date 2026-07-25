@@ -8,130 +8,159 @@
 import CoreImage
 
 class DepthAwareFilter: CIFilter {
-    nonisolated(unsafe) static var kernel: CIKernel? = {
-        let kernelString = """
+    nonisolated(unsafe) static var legacyKernel: CIKernel? = {
+        compileKernel(source: legacyKernelSource, label: "legacy")
+    }()
+
+    nonisolated(unsafe) static var foregroundAggressiveKernel: CIKernel? = {
+        compileKernel(source: foregroundAggressiveKernelSource, label: "foregroundAggressive")
+    }()
+
+    static func kernel(for mode: DepthAwareMode) -> CIKernel? {
+        switch mode {
+        case .legacyHeuristic:
+            return legacyKernel
+        case .foregroundAggressive:
+            return foregroundAggressiveKernel ?? legacyKernel
+        }
+    }
+
+    private static let legacyKernelSource = """
         kernel vec4 depthAwareCorrection(sampler image, float autoStrength, float depthStrength) {
             vec2 coord = samplerCoord(image);
             vec4 pixel = sample(image, coord);
-            
-            // --- 1. UDCP Base Calculation ---
+
             float maxGB = max(pixel.g, pixel.b);
             float redDeficiency = maxGB - pixel.r;
-            
-            // --- 2. THE LOCKOUT MASKS (Aggressive) ---
-            
-            // A. The Blue Lock (Strict)
-            // Deep water is Blue dominant (B > G). Reefs/Rocks are Green/Yellow dominant (G > B).
-            // If Blue is just 1% stronger than Green, kill the correction immediately.
+
             float blueRatio = pixel.b / max(pixel.g, 0.001);
             float blueLock = 1.0 - smoothstep(1.0, 1.05, blueRatio);
-            
-            // B. The Saturation Lock (Fixes Cyan Water)
-            // Water is colorful (High Saturation). Dead coral/rock is dull (Low Saturation).
-            // We only want to add color to the DULL parts.
+
             float maxCh = max(pixel.r, max(pixel.g, pixel.b));
             float minCh = min(pixel.r, min(pixel.g, pixel.b));
             float sat = (maxCh - minCh) / max(maxCh, 0.001);
-            
-            // If saturation is > 30%, fade out the correction.
             float satLock = 1.0 - smoothstep(0.2, 0.5, sat);
-            
-            // C. The Standard Masks (Shadow/Highlight)
+
             float shadowMask = smoothstep(0.10, 0.30, maxGB);
-            
-            // C. Highlight Mask (The "Yellow Fish" Fix)
-            // Old Logic: Blocked anything bright. This killed the Yellow Fish.
-            // New Logic: Only block things that are Bright AND Grey (Low Saturation).
-            
-            // 1. Calculate Saturation (reuse from satLock calculation above)
-            // sat is already calculated above for satLock
-            
-            // 2. Identify "Bright" pixels (potential sand OR fish)
+
             float isBright = smoothstep(0.65, 0.95, maxGB);
-            
-            // 3. Identify "Grey" pixels (sand/foam)
-            // Fish are colorful (Sat > 0.3). Sand is dull (Sat < 0.2).
             float isGrey = 1.0 - smoothstep(0.2, 0.4, sat);
-            
-            // 4. Combine: Mask = 0 ONLY if it is Bright AND Grey.
-            // If it's a bright yellow fish (High Sat), isGrey is 0, so isSand is 0, so Mask is 1.0 (Corrected).
             float isSand = isBright * isGrey;
             float highlightMask = 1.0 - isSand;
-            
-            // --- 3. COMBINE MASKS ---
-            // The filter now only runs if ALL conditions are met:
-            // Not too dark, Not too bright, NOT Blue dominant, and NOT Vivid.
+
             float depthMap = shadowMask * highlightMask * blueLock * satLock;
-            
-            // Apply deficiency check last (scalar)
             depthMap *= smoothstep(0.1, 0.4, redDeficiency);
-            
-            // --- 4. APPLY CORRECTION ---
+
             float strength = (depthStrength / 100.0) * (autoStrength / 100.0);
-            
-            // Red Gain
             float redGain = 1.0 + (strength * depthMap * 0.35);
-            
-            // Noise Gate (Protect dark shadows from rusty noise)
+
             float noiseGate = smoothstep(0.02, 0.08, pixel.r);
             redGain = mix(1.0, redGain, noiseGate);
-            
-            // Green Limit (Physics Clamp)
+
             float proposedRed = pixel.r * redGain;
-            float maxAllowedRed = pixel.g * 1.05; 
+            float maxAllowedRed = pixel.g * 1.05;
             if (proposedRed > maxAllowedRed) {
                 redGain = maxAllowedRed / (pixel.r + 0.0001);
             }
-            
+
             vec3 corrected = vec3(
                 pixel.r * redGain,
                 pixel.g * (1.0 + strength * depthMap * 0.1),
                 pixel.b * (1.0 - strength * depthMap * 0.15)
             );
-            
+
             return vec4(clamp(corrected, 0.0, 1.0), pixel.a);
         }
         """
-        
-        // Note: CIKernel(source:) is deprecated but still functional
-        // Alternative would be Metal shaders, but CIKernel works for Core Image integration
-        // To suppress the deprecation warning, define CI_SILENCE_GL_DEPRECATION in build settings
-        // or use: #define CI_SILENCE_GL_DEPRECATION before import CoreImage
-        let compiled = CIKernel(source: kernelString)
+
+    /// Foreground path: no blue lock, saturation lock, or green-limit clamp.
+    private static let foregroundAggressiveKernelSource = """
+        kernel vec4 depthAwareForeground(sampler image, float autoStrength, float depthStrength) {
+            vec2 coord = samplerCoord(image);
+            vec4 pixel = sample(image, coord);
+
+            float maxGB = max(pixel.g, pixel.b);
+            float redDeficiency = maxGB - pixel.r;
+
+            float shadowMask = smoothstep(0.08, 0.28, maxGB);
+
+            float maxCh = max(pixel.r, max(pixel.g, pixel.b));
+            float minCh = min(pixel.r, min(pixel.g, pixel.b));
+            float sat = (maxCh - minCh) / max(maxCh, 0.001);
+            float isBright = smoothstep(0.70, 0.98, maxGB);
+            float isGrey = 1.0 - smoothstep(0.2, 0.4, sat);
+            float highlightMask = 1.0 - (isBright * isGrey);
+
+            float depthMap = shadowMask * highlightMask;
+            depthMap *= smoothstep(0.05, 0.35, redDeficiency);
+
+            float maxRG = max(pixel.r, pixel.g);
+            float blueDom = smoothstep(0.05, 0.20, pixel.b - maxRG);
+            float litWater = smoothstep(0.10, 0.28, pixel.b);
+            float warmth = pixel.r - pixel.b;
+            float waterPocket = blueDom * litWater * (1.0 - smoothstep(0.06, 0.20, warmth));
+            depthMap *= (1.0 - waterPocket * 0.92);
+
+            float strength = (depthStrength / 100.0) * (autoStrength / 100.0);
+            float redGain = 1.0 + (strength * depthMap * 0.55);
+
+            float noiseGate = smoothstep(0.015, 0.06, pixel.r);
+            redGain = mix(1.0, redGain, noiseGate);
+
+            vec3 corrected = vec3(
+                pixel.r * redGain,
+                pixel.g * (1.0 + strength * depthMap * 0.12),
+                pixel.b * (1.0 - strength * depthMap * 0.08)
+            );
+
+            return vec4(clamp(corrected, 0.0, 1.0), pixel.a);
+        }
+        """
+
+    private static func compileKernel(source: String, label: String) -> CIKernel? {
+        let compiled = CIKernel(source: source)
         if compiled == nil {
-            print("DepthAwareFilter: WARNING - Failed to compile Metal kernel, will use fallback")
+            print("DepthAwareFilter: WARNING - Failed to compile \(label) kernel")
         }
         return compiled
-    }()
-    
+    }
+
     @objc dynamic var inputImage: CIImage?
     @objc dynamic var inputAutoStrength: CGFloat = 50.0
     @objc dynamic var inputDepthStrength: CGFloat = 50.0
-    
+    @objc dynamic var inputMode: Int = 0
+
     override var outputImage: CIImage? {
-        guard let inputImage = inputImage,
-              let kernel = DepthAwareFilter.kernel else {
-            return inputImage
-        }
-        
-        return kernel.apply(
-            extent: inputImage.extent,
-            roiCallback: { _, rect in
-                return rect
-            },
-            arguments: [
-                inputImage,
-                inputAutoStrength,
-                inputDepthStrength
-            ]
+        guard let inputImage = inputImage else { return nil }
+        let mode: DepthAwareMode = inputMode == 1 ? .foregroundAggressive : .legacyHeuristic
+        return Self.apply(
+            to: inputImage,
+            autoStrength: inputAutoStrength,
+            depthStrength: inputDepthStrength,
+            mode: mode
         )
     }
-    
-    // Placeholder - simplified version using existing filters
+
+    static func apply(
+        to image: CIImage,
+        autoStrength: CGFloat,
+        depthStrength: CGFloat,
+        mode: DepthAwareMode = .legacyHeuristic
+    ) -> CIImage? {
+        guard let kernel = kernel(for: mode) else { return image }
+        return kernel.apply(
+            extent: image.extent,
+            roiCallback: { _, rect in rect },
+            arguments: [image, autoStrength, depthStrength]
+        )
+    }
+
     static func applySimplified(to image: CIImage, autoStrength: Double, depthStrength: Double) -> CIImage {
-        // Current implementation uses simplified approach in FilterProcessor
-        // Full Metal kernel implementation will replace this
-        return image
+        image
     }
 }
 
+// Backward compatibility for existing references.
+extension DepthAwareFilter {
+    nonisolated(unsafe) static var kernel: CIKernel? { legacyKernel }
+}

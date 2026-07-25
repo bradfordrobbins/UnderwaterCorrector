@@ -20,24 +20,27 @@ enum UnderwaterDehazeKernelSource {
             return pixel;
         }
 
-        // Underwater: red attenuates first — min(R,G) responds to veiling, not blue depth.
+        // Underwater: red attenuates first — min(R,G) estimates veiling transmission.
         float darkChannel = min(pixel.r, pixel.g);
-        vec3 airlight = vec3(0.70, 0.80, 0.94);
-        float omega = 0.92 * amount;
-        float t = 1.0 - omega * (darkChannel / max(airlight.r, 0.05));
+        float airlightLuma = 0.78;
+        float omega = 0.85 * amount;
+        float t = 1.0 - omega * (darkChannel / 0.72);
         t = clamp(t, 0.12, 1.0);
 
-        vec3 dehazed = (pixel.rgb - airlight) / t + airlight;
+        // Recover visibility in luminance while preserving original chroma hue.
+        float luma = dot(pixel.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float dehazedLuma = (luma - airlightLuma * 0.45) / t + airlightLuma * 0.45;
+        dehazedLuma = clamp(dehazedLuma, 0.0, 1.0);
+        float scale = clamp(dehazedLuma / max(luma, 0.02), 0.55, 2.8);
+        vec3 dehazed = clamp(pixel.rgb * scale, 0.0, 1.0);
+
+        // Mild blue-veil pull in open water only — avoid shifting water toward green.
+        float blueVeil = smoothstep(0.06, 0.30, pixel.b - max(pixel.r, pixel.g));
+        dehazed.b = mix(dehazed.b, max(dehazed.r, dehazed.g) * 0.985, blueVeil * amount * 0.40);
         dehazed = clamp(dehazed, 0.0, 1.0);
 
-        // Extra veil pull on dominant blue haze (open water)
-        float blueVeil = smoothstep(0.08, 0.35, pixel.b - max(pixel.r, pixel.g));
-        dehazed.g = mix(dehazed.g, dehazed.g * 0.96 + dehazed.r * 0.04, blueVeil * amount);
-        dehazed.b = mix(dehazed.b, max(dehazed.r, dehazed.g) * 0.97, blueVeil * amount * 0.85);
-        dehazed = clamp(dehazed, 0.0, 1.0);
-
-        vec3 out = mix(pixel.rgb, dehazed, amount);
-        return vec4(out, pixel.a);
+        vec3 blended = mix(pixel.rgb, dehazed, amount);
+        return vec4(blended, pixel.a);
     }
     """
 }
@@ -100,9 +103,9 @@ class UnderwaterDehazePipeline {
         }
 
         colorMatrix.setValue(enhanced, forKey: kCIInputImageKey)
-        let blueScale = CGFloat(1.0 - intensity * 0.14)
-        let greenScale = CGFloat(1.0 - intensity * 0.06)
-        let redScale = CGFloat(1.0 + intensity * 0.04)
+        let blueScale = CGFloat(1.0 - intensity * 0.10)
+        let greenScale = CGFloat(1.0 - intensity * 0.03)
+        let redScale = CGFloat(1.0 + intensity * 0.03)
         colorMatrix.setValue(CIVector(x: redScale, y: 0, z: 0, w: 0), forKey: "inputRVector")
         colorMatrix.setValue(CIVector(x: 0, y: greenScale, z: 0, w: 0), forKey: "inputGVector")
         colorMatrix.setValue(CIVector(x: 0, y: 0, z: blueScale, w: 0), forKey: "inputBVector")
