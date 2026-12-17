@@ -314,39 +314,15 @@ class FilterProcessor {
             // 2. Dehazing (RGB) - underwater-specific, BEFORE LAB conversion
             // 3. RGB → LAB conversion (single conversion)
             
-            var claheHistogramStats: HistogramStats? = nil
-            
-            if options.enableSemanticDualPipeline {
-                if let semanticMask, SemanticMaskProvider.maskContainsForeground(semanticMask) {
-                    report("Semantic dual pipeline")
-                    processedImage = processor.processSemanticDualPipeline(
-                        image: ciImage,
-                        parameters: parameters,
-                        options: options,
-                        mask: semanticMask,
-                        compositeMask: semanticCompositeMask,
-                        report: report,
-                        debugEnabled: debugEnabled
-                    )
-                } else {
-                    processedImage = processor.processOpenWaterOnly(
-                        image: ciImage,
-                        parameters: parameters,
-                        options: options,
-                        report: report,
-                        debugEnabled: debugEnabled
-                    )
-                }
-            } else {
-                report("Unified background pipeline (dual pipeline off)")
-                processedImage = processor.processOpenWaterOnly(
-                    image: ciImage,
-                    parameters: parameters,
-                    options: options,
-                    report: report,
-                    debugEnabled: debugEnabled
-                )
-            }
+            processedImage = processor.processUnified(
+                image: ciImage,
+                parameters: parameters,
+                options: options,
+                subjectMask: processor.usableSubjectMask(semanticMask, options: options),
+                compositeMask: semanticCompositeMask,
+                report: report,
+                debugEnabled: debugEnabled
+            )
             
             // Convert back to UIImage using original extent (not processedImage.extent which might be infinite)
             // Let Core Image handle color space automatically for best results
@@ -477,150 +453,162 @@ class FilterProcessor {
             return image
         }
 
-        if options.enableSemanticDualPipeline {
-            if let semanticMask, SemanticMaskProvider.maskContainsForeground(semanticMask) {
-                report("Semantic dual pipeline (video frame)")
-                return processSemanticDualPipeline(
-                    image: image,
-                    parameters: parameters,
-                    options: options,
-                    mask: semanticMask,
-                    compositeMask: semanticCompositeMask,
-                    report: report,
-                    debugEnabled: debugEnabled
+        return processUnified(
+            image: image,
+            parameters: parameters,
+            options: options,
+            subjectMask: usableSubjectMask(semanticMask, options: options),
+            compositeMask: semanticCompositeMask,
+            report: report,
+            debugEnabled: debugEnabled
+        )
+    }
+
+    /// The subject mask to split on, or nil when the whole frame should take the open-water path.
+    nonisolated private func usableSubjectMask(_ mask: CIImage?, options: FilterOptions) -> CIImage? {
+        guard options.enableSemanticDualPipeline, let mask else { return nil }
+        return SemanticMaskProvider.maskContainsForeground(mask) ? mask : nil
+    }
+
+    /// Unified correction:
+    ///
+    /// 1. Shared, image-adaptive white balance in linear light (whole frame).
+    /// 2. Chroma-only denoise scaled by the applied gain.
+    /// 3. Background path: veil removal → tone → blue/aqua HSL.
+    /// 4. Foreground path (only with a subject mask): red reconstruction → tone → vibrance → sharpen.
+    /// 5. Composite with the feathered mask; gamma.
+    /// 6. Look grade (red mix, hue-selective saturation, S-curve); optional polish.
+    ///
+    /// The two paths differ in tone and detail only. Hue is decided once, in step 1,
+    /// so mask errors show up as a soft tonal transition rather than a colour halo.
+    nonisolated private func processUnified(
+        image: CIImage,
+        parameters: FilterParameters,
+        options: FilterOptions,
+        subjectMask: CIImage?,
+        compositeMask: CIImage?,
+        report: @escaping (String) -> Void,
+        debugEnabled: Bool
+    ) -> CIImage {
+        let extent = image.extent
+        let alignedSubject = subjectMask.map { alignSemanticMask($0, to: extent) }
+
+        // 1. Shared adaptive white balance.
+        var shared = image
+        var gains = WhiteBalanceGains.identity
+        if options.enableWhiteBalance {
+            report("Adaptive white balance")
+            let estimate = AdaptiveWhiteBalance.estimate(
+                image: image,
+                subjectMask: alignedSubject,
+                parameters: parameters,
+                context: context
+            )
+            gains = estimate.gains
+            if debugEnabled {
+                print(String(
+                    format: "FilterProcessor: WB illuminant (%.3f, 1, %.3f) measured R×%.2f B×%.2f prior R×%.2f B×%.2f balanced %.2f → R×%.2f G×%.2f B×%.2f",
+                    estimate.illuminant.x, estimate.illuminant.z,
+                    estimate.measuredGains.r, estimate.measuredGains.b,
+                    estimate.priorGains.r, estimate.priorGains.b,
+                    estimate.balancedConfidence,
+                    gains.r, gains.g, gains.b
+                ))
+            }
+            shared = AdaptiveWhiteBalance.apply(to: image, gains: gains)
+            shared = ensureFiniteExtent(shared, fallback: extent)
+        }
+
+        // 2. Chroma denoise proportional to the gain we just applied.
+        let denoiseStrength = ChromaDenoise.strength(forMaxGain: gains.maxGain)
+        if denoiseStrength > 0.02 {
+            report("Chroma denoise")
+            shared = ChromaDenoise.apply(
+                to: shared,
+                strength: denoiseStrength,
+                radius: ChromaDenoise.radius(for: extent)
+            )
+        }
+        shared = shared.cropped(to: extent)
+
+        // 3. Background (open water) path.
+        let backgroundParams = BackgroundParameters.from(parameters)
+        var background = shared
+        if backgroundParams.haze > 0.005 {
+            report("Veil removal")
+            if let veil = VeilRemoval.estimateVeil(image: shared, subjectMask: alignedSubject, context: context) {
+                if debugEnabled {
+                    print(String(format: "FilterProcessor: veil A = (%.3f, %.3f, %.3f) amount %.2f",
+                                 veil.x, veil.y, veil.z, backgroundParams.haze))
+                }
+                background = VeilRemoval.apply(to: background, veil: veil, amount: backgroundParams.haze)
+            }
+        }
+        report("Background tone")
+        background = SemanticBackgroundPipeline.applyTone(to: background, params: backgroundParams)
+        background = SemanticBackgroundPipeline.applyBlueAqua(to: background, params: backgroundParams)
+        background = ensureFiniteExtent(background, fallback: extent).cropped(to: extent)
+
+        var result: CIImage
+        if let alignedSubject {
+            // 4. Foreground (subject) path.
+            report("Foreground red reconstruction + tone")
+            let subjectStats = SceneStatistics.regionStats(
+                image: shared,
+                weight: alignedSubject,
+                context: context,
+                minkowskiP: 1
+            )
+            let redParams = RedReconstructionParameters.from(
+                stats: subjectStats,
+                alpha: Float(parameters.foregroundRedRecovery)
+            )
+            if debugEnabled {
+                print(String(format: "FilterProcessor: subject red deficit %.3f blue deficit %.3f",
+                             redParams.redDeficit, redParams.blueDeficit))
+            }
+            let foreground = SemanticForegroundPipeline.apply(
+                to: shared,
+                params: DirectDriveParameters.from(parameters),
+                redReconstruction: redParams
+            )
+
+            // 5. Composite.
+            report("Compositing with Vision mask")
+            let blendMask: CIImage
+            if let compositeMask {
+                blendMask = alignSemanticMask(compositeMask, to: extent)
+            } else {
+                blendMask = SemanticMaskProvider.compositeMask(
+                    from: image,
+                    rawMask: alignedSubject,
+                    refineMask: options.enableSemanticMaskRefinement
                 )
             }
-            report("Open water (video frame)")
-            return processOpenWaterOnly(
-                image: image,
-                parameters: parameters,
-                options: options,
-                report: report,
-                debugEnabled: debugEnabled
+            result = compositeWithMask(
+                foreground: foreground,
+                background: background,
+                mask: blendMask,
+                extent: extent
             )
+        } else {
+            result = background
         }
-
-        report("Unified background pipeline (dual pipeline off, video)")
-        return processOpenWaterOnly(
-            image: image,
-            parameters: parameters,
-            options: options,
-            report: report,
-            debugEnabled: debugEnabled
-        )
-    }
-
-    /// Full-frame background path (dual pipeline off, or dual on with no subject).
-    nonisolated private func processOpenWaterOnly(
-        image: CIImage,
-        parameters: FilterParameters,
-        options: FilterOptions,
-        report: @escaping (String) -> Void,
-        debugEnabled: Bool
-    ) -> CIImage {
-        let extent = image.extent
-        var result = processOpenWaterBackground(
-            image: image,
-            parameters: parameters,
-            options: options,
-            report: report,
-            debugEnabled: debugEnabled
-        )
-        .cropped(to: extent)
-        result = applySharedPolish(
-            to: result,
-            parameters: parameters,
-            options: options,
-            originalExtent: extent,
-            report: report
-        )
-        return ensureFiniteExtent(result, fallback: extent)
-    }
-
-    /// Open-water path: conservative WB, light dehaze, tone, blue/aqua HSL, mild gamma (no RGB crush / exposure lift).
-    nonisolated private func processOpenWaterBackground(
-        image: CIImage,
-        parameters: FilterParameters,
-        options: FilterOptions,
-        report: @escaping (String) -> Void,
-        debugEnabled: Bool
-    ) -> CIImage {
-        let originalExtent = image.extent
-        var processed = image
-        let toneParams = BackgroundParameters.from(parameters)
-
-        if options.enableWhiteBalance {
-            report("Background color LUT (depth + water type + temp/tint)")
-            processed = UnderwaterBackgroundLUT.apply(to: processed, parameters: parameters)
-            processed = ensureFiniteExtent(processed, fallback: originalExtent)
-        }
-
-        if parameters.backgroundDehazeIntensity > 0.01 {
-            report("Background dehaze")
-            var dehazeParams = parameters
-            dehazeParams.dehazingIntensity = parameters.backgroundDehazeIntensity
-            processed = applyDehazing(processed, parameters: dehazeParams)
-            processed = ensureFiniteExtent(processed, fallback: originalExtent)
-        }
-
-        report("Background tone (shadow / contrast)")
-        processed = SemanticBackgroundPipeline.applyTone(to: processed, params: toneParams)
-        processed = ensureFiniteExtent(processed, fallback: originalExtent)
 
         if options.enableGamma {
-            report("Background gamma")
-            processed = applyGamma(processed, parameters: parameters)
-            processed = ensureFiniteExtent(processed, fallback: originalExtent)
+            result = applyGamma(result, parameters: parameters)
+            result = ensureFiniteExtent(result, fallback: extent)
         }
 
-        return ensureFiniteExtent(processed, fallback: originalExtent)
-    }
-
-    nonisolated private func processSemanticDualPipeline(
-        image: CIImage,
-        parameters: FilterParameters,
-        options: FilterOptions,
-        mask: CIImage,
-        compositeMask: CIImage? = nil,
-        report: @escaping (String) -> Void,
-        debugEnabled: Bool
-    ) -> CIImage {
-        let extent = image.extent
-        let alignedMask = alignSemanticMask(mask, to: extent)
-        let source = image
-
-        report("Background open-water pipeline")
-        let background = processOpenWaterBackground(
-            image: source,
-            parameters: parameters,
-            options: options,
-            report: report,
-            debugEnabled: debugEnabled
-        )
-        .cropped(to: extent)
-
-        report("Foreground direct-drive pipeline")
-        let directDrive = DirectDriveParameters.from(parameters)
-        let foreground = SemanticForegroundPipeline.apply(to: source, params: directDrive)
-            .cropped(to: extent)
-
-        report("Compositing with Vision mask")
-        let blendMask: CIImage
-        if let compositeMask {
-            blendMask = alignSemanticMask(compositeMask, to: extent)
-        } else {
-            blendMask = SemanticMaskProvider.compositeMask(
-                from: source,
-                rawMask: alignedMask,
-                refineMask: options.enableSemanticMaskRefinement
-            )
+        // 6. Look grade on the corrected composite (hue is already decided, so this
+        //    only shapes it: red mix, hue-selective saturation, S-curve).
+        let look = LookParameters.from(parameters)
+        if !look.isIdentity {
+            report("Look grade")
+            result = UnderwaterLook.apply(to: result, params: look)
+            result = ensureFiniteExtent(result, fallback: extent)
         }
-        var result = compositeWithMask(
-            foreground: foreground,
-            background: background,
-            mask: blendMask,
-            extent: extent
-        )
+
         result = applySharedPolish(
             to: result,
             parameters: parameters,

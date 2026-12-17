@@ -2,7 +2,9 @@
 //  MediaAsset.swift
 //  UnderwaterCorrector
 //
-//  Wrapper for Photos framework assets
+//  Wrapper for media from the Photos library or from a file on disk (Files app,
+//  iCloud Drive, external storage). The editor talks to this type only, so both
+//  sources go through the same loading API.
 //
 
 import Foundation
@@ -10,6 +12,8 @@ import Photos
 import UIKit
 import Combine
 import AVFoundation
+import ImageIO
+import UniformTypeIdentifiers
 
 enum MediaType {
     case photo
@@ -17,32 +21,150 @@ enum MediaType {
 }
 
 class MediaAsset: ObservableObject, Identifiable, Equatable {
+    enum Source {
+        case photoLibrary(PHAsset)
+        /// A local file the app can read for the lifetime of the session
+        /// (see `MediaAsset.importFile(from:)`, which copies security-scoped URLs).
+        case file(URL)
+    }
+
     let id: String
-    let phAsset: PHAsset
+    let source: Source
     let mediaType: MediaType
+
+    /// Backing Photos asset when the media came from the library.
+    var phAsset: PHAsset? {
+        if case .photoLibrary(let asset) = source { return asset }
+        return nil
+    }
+
+    /// Backing file when the media was opened from disk.
+    var fileURL: URL? {
+        if case .file(let url) = source { return url }
+        return nil
+    }
+
+    /// User-facing name (file name for files, nil for library assets).
+    var displayName: String? { fileURL?.lastPathComponent }
     
     @Published var thumbnail: UIImage?
     @Published var isLoading: Bool = false
     
     init(phAsset: PHAsset) {
         self.id = phAsset.localIdentifier
-        self.phAsset = phAsset
+        self.source = .photoLibrary(phAsset)
         self.mediaType = phAsset.mediaType == .video ? .video : .photo
         
+        loadThumbnail()
+    }
+
+    /// Wraps a readable local file. `mediaType` is inferred from the file's UTType
+    /// (falls back to the path extension, then to photo).
+    init(fileURL: URL) {
+        self.id = "file:" + fileURL.standardizedFileURL.path
+        self.source = .file(fileURL)
+        self.mediaType = Self.mediaType(forFile: fileURL)
+
         loadThumbnail()
     }
     
     static func == (lhs: MediaAsset, rhs: MediaAsset) -> Bool {
         return lhs.id == rhs.id
     }
-    
+
+    // MARK: - File import
+
+    static let supportedImportTypes: [UTType] = [.image, .movie, .video]
+
+    /// Directory holding session copies of imported files.
+    static var importDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("ImportedMedia", isDirectory: true)
+    }
+
+    /// Copies a (possibly security-scoped) file picked from the Files app into the
+    /// app's temp directory and returns an asset for the copy. The copy is what lets
+    /// the editor keep reading the file after the picker's access scope ends.
+    static func importFile(from pickedURL: URL) throws -> MediaAsset {
+        let scoped = pickedURL.startAccessingSecurityScopedResource()
+        defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: importDirectory, withIntermediateDirectories: true)
+        let destination = importDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        let localURL = destination.appendingPathComponent(pickedURL.lastPathComponent)
+
+        // NSFileCoordinator makes iCloud Drive download the file if it is not local yet.
+        var coordinatorError: NSError?
+        var copyError: Error?
+        NSFileCoordinator().coordinate(readingItemAt: pickedURL, options: [], error: &coordinatorError) { readURL in
+            do {
+                try fm.copyItem(at: readURL, to: localURL)
+            } catch {
+                copyError = error
+            }
+        }
+        if let coordinatorError { throw coordinatorError }
+        if let copyError { throw copyError }
+
+        return MediaAsset(fileURL: localURL)
+    }
+
+    /// Removes all session copies made by `importFile(from:)`.
+    static func clearImportedFiles() {
+        try? FileManager.default.removeItem(at: importDirectory)
+    }
+
+    private static func mediaType(forFile url: URL) -> MediaType {
+        let type = (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)
+            ?? UTType(filenameExtension: url.pathExtension)
+        if let type, type.conforms(to: .movie) || type.conforms(to: .video) || type.conforms(to: .audiovisualContent) {
+            return .video
+        }
+        return .photo
+    }
+
+    // MARK: - File loaders
+
+    /// Full-size, orientation-normalised decode of an image file (HEIC, JPEG, PNG, RAW …).
+    private static func decodeImageFile(_ url: URL, maxPixelDimension: CGFloat? = nil) -> UIImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        var options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        if let maxPixelDimension {
+            options[kCGImageSourceThumbnailMaxPixelSize] = Int(maxPixelDimension)
+        } else if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                  let w = props[kCGImagePropertyPixelWidth] as? CGFloat,
+                  let h = props[kCGImagePropertyPixelHeight] as? CGFloat {
+            options[kCGImageSourceThumbnailMaxPixelSize] = Int(max(w, h))
+        }
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) {
+            return UIImage(cgImage: cg)
+        }
+        // Fallback: plain decode (orientation handled by UIImage).
+        return UIImage(contentsOfFile: url.path)
+    }
+
     private func loadThumbnail() {
         isLoading = true
+        let targetSize = CGSize(width: 300, height: 300)
+
+        if let fileURL {
+            loadFileThumbnail(fileURL, targetSize: targetSize)
+            return
+        }
+        guard let phAsset else {
+            isLoading = false
+            return
+        }
+
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
         options.isSynchronous = false
-        
-        let targetSize = CGSize(width: 300, height: 300)
         
         if mediaType == .video {
             // For videos, use requestAVAsset to get thumbnail (fast format)
@@ -88,9 +210,44 @@ class MediaAsset: ObservableObject, Identifiable, Equatable {
         }
     }
     
+    private func loadFileThumbnail(_ url: URL, targetSize: CGSize) {
+        if mediaType == .video {
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = targetSize
+            let time = CMTime(seconds: 0, preferredTimescale: 600)
+            generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { [weak self] _, cgImage, _, _, error in
+                DispatchQueue.main.async {
+                    if let cgImage, error == nil {
+                        self?.thumbnail = UIImage(cgImage: cgImage)
+                    }
+                    self?.isLoading = false
+                }
+            }
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let image = Self.decodeImageFile(url, maxPixelDimension: max(targetSize.width, targetSize.height))
+                DispatchQueue.main.async {
+                    self?.thumbnail = image
+                    self?.isLoading = false
+                }
+            }
+        }
+    }
+    
     @MainActor
     func loadFullImage() async -> UIImage? {
         //print("MediaAsset.loadFullImage: Starting for asset \(id), type: \(mediaType)")
+
+        if let fileURL {
+            if mediaType == .video {
+                return await extractFrame(at: CMTime(seconds: 0, preferredTimescale: 600))
+            }
+            return await Task.detached(priority: .userInitiated) {
+                Self.decodeImageFile(fileURL)
+            }.value
+        }
+        guard let phAsset else { return nil }
         
         if mediaType == .video {
             //print("MediaAsset.loadFullImage: Loading video frame with iCloud fallback")
@@ -115,7 +272,7 @@ class MediaAsset: ObservableObject, Identifiable, Equatable {
                 }
                 
                 PHImageManager.default().requestImage(
-                    for: self.phAsset,
+                    for: phAsset,
                     targetSize: previewSize,
                     contentMode: .aspectFit,
                     options: previewOptions
@@ -139,7 +296,7 @@ class MediaAsset: ObservableObject, Identifiable, Equatable {
                     
                     // Request full resolution for video frames
                     PHImageManager.default().requestImage(
-                        for: self.phAsset,
+                        for: phAsset,
                         targetSize: PHImageManagerMaximumSize, // Request maximum resolution
                         contentMode: .aspectFit,
                         options: options
@@ -369,8 +526,19 @@ class MediaAsset: ObservableObject, Identifiable, Equatable {
     
     // MARK: - Video Asset Helpers
     
+    /// The playable/exportable AVAsset for a video (library or file). Nil for photos or on failure.
+    @MainActor
+    func loadAVAsset(deliveryMode: PHVideoRequestOptionsDeliveryMode = .highQualityFormat, timeoutSeconds: Double = 12) async -> AVAsset? {
+        guard mediaType == .video else { return nil }
+        return await requestAVAsset(timeoutSeconds: timeoutSeconds, deliveryMode: deliveryMode, label: "loadAVAsset")
+    }
+
     @MainActor
     private func requestAVAsset(timeoutSeconds: Double, deliveryMode: PHVideoRequestOptionsDeliveryMode, label: String) async -> AVAsset? {
+        if let fileURL {
+            return AVURLAsset(url: fileURL)
+        }
+        guard let phAsset else { return nil }
         return await withCheckedContinuation { continuation in
             let videoOptions = PHVideoRequestOptions()
             videoOptions.deliveryMode = deliveryMode

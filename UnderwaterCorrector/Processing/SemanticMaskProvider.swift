@@ -77,7 +77,7 @@ final class SemanticMaskProvider {
                 float warmth = (s.r - s.b) + 0.35 * (s.g - s.b);
                 float sat = max(s.r, max(s.g, s.b)) - min(s.r, min(s.g, s.b));
                 float blueWater = smoothstep(0.02, 0.22, s.b - max(s.r, s.g));
-                float score = max(0.0, warmth + sat * 0.85 - blueWater * 0.35);
+                float score = clamp(warmth + sat * 0.85 - blueWater * 0.35, 0.0, 1.0);
                 return vec4(score, score, score, 1.0);
             }
         """)
@@ -138,11 +138,24 @@ final class SemanticMaskProvider {
     }()
 
     var visionAnalysisMaxDimension: CGFloat = 1536
-    /// Soft edge width for compositing. Keep small to avoid halos around divers.
-    var defaultFeatherRadius: Float = 2.0
-    /// Shrinks the mask inward before feathering so aggressive foreground correction
-    /// does not bleed into open water at subject boundaries.
-    var defaultMaskErosionRadius: Float = 1.5
+
+    /// Soft edge width for compositing, relative to image size (≈0.5% of the long edge,
+    /// ~10 px at 2048). The two pipelines share hue, so a wide tonal blend is safe and
+    /// hides Vision's boundary error.
+    static func featherRadius(for size: CGSize) -> Float {
+        Float(max(2.0, 0.005 * max(size.width, size.height)))
+    }
+
+    /// Shrinks the mask inward slightly so the blend band sits on the subject edge
+    /// rather than in open water (~0.1% of the long edge, 2 px at 2048).
+    static func erosionRadius(for size: CGSize) -> Float {
+        Float(max(1.0, 0.001 * max(size.width, size.height)))
+    }
+
+    /// Minimum separation between a heuristic candidate region's mean warmth score and
+    /// the rest of the frame. Otsu always finds a split; this rejects splits that are
+    /// just texture inside uniform water.
+    static let heuristicMinimumWarmthContrast: Float = 0.10
 
     private let context: CIContext
 
@@ -167,10 +180,18 @@ final class SemanticMaskProvider {
         try await Task(priority: .userInitiated) {
             try Self.generateMaskSync(
                 from: image,
-                visionAnalysisMaxDimension: Self.shared.visionAnalysisMaxDimension,
-                featherRadius: featherRadius ?? Self.shared.defaultFeatherRadius
+                visionAnalysisMaxDimension: Self.shared.visionAnalysisMaxDimension
             )
         }.value
+    }
+
+    /// Synchronous variant for export loops (video) that already run off the main thread.
+    func generateMaskSync(from image: CIImage) throws -> SemanticMaskGenerationResult {
+        guard let uiImage = Self.uiImage(from: image) else { throw SemanticMaskError.invalidImage }
+        return try Self.generateMaskSync(
+            from: uiImage,
+            visionAnalysisMaxDimension: visionAnalysisMaxDimension
+        )
     }
 
     func makeDebugOverlay(source: CIImage, mask: CIImage) -> UIImage? {
@@ -208,8 +229,7 @@ final class SemanticMaskProvider {
 
     private static func generateMaskSync(
         from image: UIImage,
-        visionAnalysisMaxDimension: CGFloat,
-        featherRadius: Float
+        visionAnalysisMaxDimension: CGFloat
     ) throws -> SemanticMaskGenerationResult {
         let start = CFAbsoluteTimeGetCurrent()
 
@@ -295,7 +315,7 @@ final class SemanticMaskProvider {
             "(\(resolvedMask.instanceCount) region(s)) in \(String(format: "%.1f", generationTimeMs))ms " +
             "(target \(Int(targetPixelSize.width))x\(Int(targetPixelSize.height)), " +
             "analysis \(Int(analysisImage.pixelSize.width))x\(Int(analysisImage.pixelSize.height)), " +
-            "erosion \(Self.shared.defaultMaskErosionRadius), feather \(Self.shared.defaultFeatherRadius))"
+            "erosion \(erosionRadius(for: targetPixelSize)), feather \(featherRadius(for: targetPixelSize)))"
         )
 
         return SemanticMaskGenerationResult(
@@ -317,11 +337,12 @@ final class SemanticMaskProvider {
         analysisCGImage: CGImage,
         targetSize: CGSize
     ) throws -> (mask: CIImage, source: SemanticMaskSource, instanceCount: Int)? {
-        if let colorMask = generateUnderwaterColorMask(from: analysisCGImage, targetSize: targetSize) {
-            return (colorMask, .underwaterHeuristic, 1)
-        }
+        // Person segmentation is a trained model; try it before the colour heuristic.
         if let personMask = try generatePersonMask(handler: handler, targetSize: targetSize) {
             return (personMask, .personSegmentation, 1)
+        }
+        if let colorMask = generateUnderwaterColorMask(from: analysisCGImage, targetSize: targetSize) {
+            return (colorMask, .underwaterHeuristic, 1)
         }
         if let objectnessMask = try generateSaliencyMask(
             handler: handler,
@@ -354,7 +375,7 @@ final class SemanticMaskProvider {
 
         let scaled = scaleMask(binarized, to: targetSize)
         let alignedExtent = CGRect(origin: .zero, size: targetSize)
-        guard maskHasForeground(scaled.cropped(to: alignedExtent), minimumAverage: 0.02) else {
+        guard maskHasForeground(scaled.cropped(to: alignedExtent), minimumAverage: 0.005) else {
             return nil
         }
         return scaled
@@ -386,12 +407,31 @@ final class SemanticMaskProvider {
         open.radius = 1.5
         mask = open.outputImage?.cropped(to: extent) ?? mask
 
-        let scaled = scaleMask(mask, to: targetSize)
-        let alignedExtent = CGRect(origin: .zero, size: targetSize)
-        guard maskHasForeground(scaled.cropped(to: alignedExtent), minimumAverage: 0.03) else {
+        // Acceptance test: the region must be measurably warmer / more saturated than
+        // the rest of the frame. Otsu always produces a split; on an empty reef or
+        // open water that split is just texture, and treating it as a subject paints
+        // random patches with the foreground path.
+        guard let coverage = averageLuminance(mask, extent: extent),
+              coverage > 0.03, coverage < 0.97,
+              let scoreMean = averageLuminance(scored, extent: extent) else {
             return nil
         }
-        return scaled
+        let insideProduct = CIFilter.multiplyCompositing()
+        insideProduct.inputImage = scored
+        insideProduct.backgroundImage = mask
+        guard let inside = insideProduct.outputImage?.cropped(to: extent),
+              let insideMean = averageLuminance(inside, extent: extent) else {
+            return nil
+        }
+        let meanInside = insideMean / coverage
+        let meanOutside = (scoreMean - insideMean) / (1 - coverage)
+        guard meanInside - meanOutside >= heuristicMinimumWarmthContrast else {
+            print(String(format: "SemanticMaskProvider: colour heuristic rejected (inside %.3f vs outside %.3f)",
+                         meanInside, meanOutside))
+            return nil
+        }
+
+        return scaleMask(mask, to: targetSize)
     }
 
     private static func generatePersonMask(
@@ -408,7 +448,7 @@ final class SemanticMaskProvider {
 
         let mask = scaleMask(CIImage(cvPixelBuffer: observation.pixelBuffer), to: targetSize)
         let extent = CGRect(origin: .zero, size: targetSize)
-        guard maskHasForeground(mask.cropped(to: extent), minimumAverage: 0.04) else {
+        guard maskHasForeground(mask.cropped(to: extent), minimumAverage: 0.01) else {
             return nil
         }
         return mask
@@ -456,36 +496,41 @@ final class SemanticMaskProvider {
         otsu.inputImage = scaled
         guard let thresholded = otsu.outputImage?.cropped(to: extent) else { return nil }
 
-        guard maskHasForeground(thresholded, minimumAverage: 0.025) else { return nil }
+        guard maskHasForeground(thresholded, minimumAverage: 0.01) else { return nil }
         return thresholded
     }
 
     private static func maskHasForeground(_ mask: CIImage, minimumAverage: Float) -> Bool {
-        let extent = mask.extent
-        guard extent.width > 0, extent.height > 0 else { return false }
-
-        let average = CIFilter.areaAverage()
-        average.inputImage = mask
-        average.extent = extent
-
-        guard let output = average.outputImage else { return false }
-
-        var pixel = [UInt8](repeating: 0, count: 4)
-        Self.shared.context.render(
-            output,
-            toBitmap: &pixel,
-            rowBytes: 4,
-            bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
-            format: .RGBA8,
-            colorSpace: CGColorSpaceCreateDeviceRGB()
-        )
-
-        let luminance = (Float(pixel[0]) + Float(pixel[1]) + Float(pixel[2])) / (3 * 255)
+        guard let luminance = averageLuminance(mask, extent: mask.extent) else { return false }
         return luminance >= minimumAverage
     }
 
+    /// Mean of (r+g+b)/3 over `extent`, read back as floats. nil on failure.
+    private static func averageLuminance(_ image: CIImage, extent: CGRect) -> Float? {
+        guard extent.width > 0, extent.height > 0, !extent.isInfinite else { return nil }
+
+        let average = CIFilter.areaAverage()
+        average.inputImage = image
+        average.extent = extent
+        guard let output = average.outputImage else { return nil }
+
+        var pixel = [Float](repeating: 0, count: 4)
+        pixel.withUnsafeMutableBytes { raw in
+            Self.shared.context.render(
+                output,
+                toBitmap: raw.baseAddress!,
+                rowBytes: 4 * MemoryLayout<Float>.size,
+                bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                format: .RGBAf,
+                colorSpace: CGColorSpace(name: CGColorSpace.linearSRGB)!
+            )
+        }
+        let value = (pixel[0] + pixel[1] + pixel[2]) / 3
+        return value.isFinite ? value : nil
+    }
+
     /// True when the mask has meaningful foreground coverage (not blank open water).
-    static func maskContainsForeground(_ mask: CIImage, minimumAverage: Float = 0.02) -> Bool {
+    static func maskContainsForeground(_ mask: CIImage, minimumAverage: Float = 0.005) -> Bool {
         maskHasForeground(mask, minimumAverage: minimumAverage)
     }
 
@@ -503,27 +548,24 @@ final class SemanticMaskProvider {
             .cropped(to: CGRect(origin: .zero, size: extent.size))
         var mask = aligned
 
-        let featherRadius: Float
         if refineMask {
-            let erosionRadius = Self.shared.defaultMaskErosionRadius
-            if erosionRadius > 0 {
+            let erosion = erosionRadius(for: extent.size)
+            if erosion > 0 {
                 let erode = CIFilter.morphologyMinimum()
                 erode.inputImage = mask
-                erode.radius = erosionRadius
+                erode.radius = erosion
                 mask = erode.outputImage?.cropped(to: extent) ?? mask
             }
             mask = refineSubjectMask(source: source, mask: mask)
-            featherRadius = Self.shared.defaultFeatherRadius
-        } else {
-            // Refinement off: aligned raw mask only (no pocket carve / erosion / feather).
-            featherRadius = 0
         }
 
-        guard featherRadius > 0 else { return mask.cropped(to: extent) }
-
+        // Always feather: the pipelines share hue, so a wide tonal blend is the
+        // cheapest way to hide Vision's boundary error. Refinement only controls
+        // erosion + water-pocket carving.
+        let feather = featherRadius(for: extent.size)
         let blur = CIFilter.gaussianBlur()
-        blur.inputImage = mask
-        blur.radius = featherRadius
+        blur.inputImage = mask.clampedToExtent()
+        blur.radius = feather
         return blur.outputImage?.cropped(to: extent) ?? mask
     }
 
@@ -569,8 +611,7 @@ final class SemanticMaskProvider {
     private static func uiImage(from image: CIImage) -> UIImage? {
         let extent = image.extent
         guard !extent.isEmpty, !extent.isInfinite else { return nil }
-        let context = CIContext(options: nil)
-        guard let cgImage = context.createCGImage(image, from: extent) else { return nil }
+        guard let cgImage = Self.shared.context.createCGImage(image, from: extent) else { return nil }
         return UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
     }
 }

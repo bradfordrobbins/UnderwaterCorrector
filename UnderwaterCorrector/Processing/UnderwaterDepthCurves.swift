@@ -9,23 +9,6 @@
 import Foundation
 
 enum UnderwaterDepthCurves {
-    /// Open-water WB only: warm slightly with depth; keep tint near neutral (magenta causes red wash on blue water).
-    struct BackgroundWhiteBalance: Equatable {
-        var temp: Double
-        var tint: Double
-    }
-
-    static func backgroundWhiteBalance(
-        at depth: Double,
-        profile: FilterParameters.WaterProfile
-    ) -> BackgroundWhiteBalance {
-        let depthOffset = max(0, min(140, depth - 10))
-        let anchor = UnderwaterProfileCurves.lutAnchor(for: profile)
-        let temp = min(130.0, anchor.tempBase + depthOffset * anchor.tempSlope)
-        let tint = max(92.0, min(108.0, anchor.tintBase + depthOffset * anchor.tintSlope))
-        return BackgroundWhiteBalance(temp: temp, tint: tint)
-    }
-
     struct BackgroundTone: Equatable {
         var shadow: Double
         var highlight: Double
@@ -34,7 +17,7 @@ enum UnderwaterDepthCurves {
         var blueSaturation: Double
         /// Blue/cyan luminance lift (increases with depth to offset dark water).
         var blueLuminance: Double
-        /// 0–10 (%), light dehaze only at depth.
+        /// 0–30 (%), veil-removal amount; grows with depth.
         var dehazePercent: Double
     }
 
@@ -94,21 +77,16 @@ enum UnderwaterDepthCurves {
     }
 }
 
-// MARK: - Water profile anchors (LUT + auto sliders)
+// MARK: - Water profile anchors
 
-/// Per–water-type defaults fed into depth curves and the background LUT.
+/// Per–water-type defaults fed into the depth curves and the white-balance prior.
 struct UnderwaterProfileLUTAnchor: Equatable {
-    var tempBase: Double
-    var tempSlope: Double
-    var tintBase: Double
-    var tintSlope: Double
     var blueSatBase: Double
     var blueSatSlope: Double
     var blueLumBase: Double
     var blueLumSlope: Double
-    var warmLUTScale: Float
-    var tintLUTScale: Float
-    var aquaGreenMix: Float
+    /// Scales the depth prior of the adaptive white balance (1.0 = Caribbean reference).
+    var whiteBalancePriorScale: Float
     var dehazeStart: Double
     var dehazeSlope: Double
     var dehazeCap: Double
@@ -119,43 +97,31 @@ enum UnderwaterProfileCurves {
         switch profile {
         case .caribbeanWarm:
             return UnderwaterProfileLUTAnchor(
-                tempBase: 102, tempSlope: 0.42,
-                tintBase: 99, tintSlope: -0.07,
                 blueSatBase: 1.02, blueSatSlope: 0.0014,
                 blueLumBase: 1.06, blueLumSlope: 0.0028,
-                warmLUTScale: 1.0, tintLUTScale: 1.0,
-                aquaGreenMix: 0.42,
-                dehazeStart: 55, dehazeSlope: 0.07, dehazeCap: 5
+                whiteBalancePriorScale: 1.0,
+                dehazeStart: 25, dehazeSlope: 0.12, dehazeCap: 12
             )
         case .temperateSea:
             return UnderwaterProfileLUTAnchor(
-                tempBase: 108, tempSlope: 0.52,
-                tintBase: 97, tintSlope: -0.10,
                 blueSatBase: 0.96, blueSatSlope: 0.0016,
                 blueLumBase: 1.10, blueLumSlope: 0.0032,
-                warmLUTScale: 1.18, tintLUTScale: 1.05,
-                aquaGreenMix: 0.36,
-                dehazeStart: 45, dehazeSlope: 0.09, dehazeCap: 7
+                whiteBalancePriorScale: 1.18,
+                dehazeStart: 20, dehazeSlope: 0.14, dehazeCap: 14
             )
         case .freshwater:
             return UnderwaterProfileLUTAnchor(
-                tempBase: 98, tempSlope: 0.34,
-                tintBase: 101, tintSlope: 0.04,
                 blueSatBase: 1.04, blueSatSlope: 0.0012,
                 blueLumBase: 1.03, blueLumSlope: 0.0024,
-                warmLUTScale: 0.88, tintLUTScale: 1.12,
-                aquaGreenMix: 0.52,
-                dehazeStart: 60, dehazeSlope: 0.05, dehazeCap: 4
+                whiteBalancePriorScale: 0.88,
+                dehazeStart: 30, dehazeSlope: 0.10, dehazeCap: 10
             )
         case .pool:
             return UnderwaterProfileLUTAnchor(
-                tempBase: 96, tempSlope: 0.28,
-                tintBase: 100, tintSlope: 0.02,
                 blueSatBase: 1.08, blueSatSlope: 0.0010,
                 blueLumBase: 1.12, blueLumSlope: 0.0034,
-                warmLUTScale: 0.68, tintLUTScale: 0.95,
-                aquaGreenMix: 0.44,
-                dehazeStart: 70, dehazeSlope: 0.04, dehazeCap: 3
+                whiteBalancePriorScale: 0.68,
+                dehazeStart: 60, dehazeSlope: 0.05, dehazeCap: 4
             )
         }
     }

@@ -21,6 +21,8 @@ struct SimpleControlsView: View {
                 Divider()
                 pipelineColumnsSection
                 Divider()
+                lookSection
+                Divider()
                 pipelineOptionsSection
             }
             .padding(.horizontal, 12)
@@ -87,6 +89,12 @@ struct SimpleControlsView: View {
             Text("Green ← → Magenta")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+            SimpleParameterSlider(title: "Auto White Balance",
+                                  value: $settings.autoWhiteBalance,
+                                  range: 0...1, step: 0.05)
+            Text("Depth preset ← → Measured from image")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
         }
     }
     
@@ -113,7 +121,13 @@ struct SimpleControlsView: View {
             }
             
             pipelineStep("White Balance") {
-                linkedControlNote("Water Temp & Tint above")
+                linkedControlNote("Shared · Water Temp, Tint & Auto WB above")
+            }
+            
+            pipelineStep("Haze") {
+                SimpleParameterSlider(title: "Veil Removal %",
+                                      value: $settings.haze,
+                                      range: 0...30, step: 1)
             }
             
             pipelineStep("Shadows") {
@@ -145,7 +159,9 @@ struct SimpleControlsView: View {
             columnTitle("Foreground")
             
             pipelineStep("Red Recovery") {
-                linkedControlNote("Depth above")
+                SimpleParameterSlider(title: "Strength",
+                                      value: $settings.foregroundRedRecovery,
+                                      range: 0...2, step: 0.05)
             }
             
             pipelineStep("Shadows") {
@@ -178,6 +194,20 @@ struct SimpleControlsView: View {
         }
     }
     
+    // MARK: - Look (after correction)
+
+    private var lookSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            columnTitle("Look")
+            SimpleParameterSlider(title: "Look Strength",
+                                  value: $settings.lookStrength,
+                                  range: 0...1, step: 0.05)
+            Text("Correction only ← → Warm pop, richer water, S-curve")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var pipelineOptionsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             columnTitle("Pipeline")

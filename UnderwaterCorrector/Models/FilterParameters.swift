@@ -87,6 +87,12 @@ struct FilterParameters: Codable, Equatable {
     var backgroundBlueLuminanceScale: Double = 1.0
     var foregroundSaturationScale: Double = 1.15
     var foregroundSharpenIntensity: Double = 0.5
+    /// 0 = depth/profile prior only, 1 = fully image-measured white balance (shades-of-gray).
+    var whiteBalanceAdaptiveStrength: Double = 0.75
+    /// α for subject red reconstruction (Ancuti). 1.0 = standard, 0 = off.
+    var foregroundRedRecovery: Double = 1.0
+    /// Post-correction "look" grade (red mix, hue-selective saturation, S-curve). 0 = off.
+    var lookStrength: Double = 0.6
     
     static let `default`: FilterParameters = {
         FilterParameters.calculateParametersFromDepth(40.0, profile: .caribbeanWarm)
@@ -134,10 +140,13 @@ struct FilterParameters: Codable, Equatable {
         params.backgroundHighlightAmount = max(0.0, min(1.0, params.backgroundHighlightAmount))
         params.backgroundContrastScale = max(0.8, min(1.25, params.backgroundContrastScale))
         params.backgroundSaturationScale = max(0.85, min(1.15, params.backgroundSaturationScale))
-        params.backgroundDehazeIntensity = max(0.0, min(20.0, params.backgroundDehazeIntensity))
+        params.backgroundDehazeIntensity = max(0.0, min(30.0, params.backgroundDehazeIntensity))
         params.backgroundBlueLuminanceScale = max(0.9, min(1.25, params.backgroundBlueLuminanceScale))
         params.foregroundSaturationScale = max(1.0, min(1.6, params.foregroundSaturationScale))
         params.foregroundSharpenIntensity = max(0.0, min(1.0, params.foregroundSharpenIntensity))
+        params.whiteBalanceAdaptiveStrength = max(0.0, min(1.0, params.whiteBalanceAdaptiveStrength))
+        params.foregroundRedRecovery = max(0.0, min(2.0, params.foregroundRedRecovery))
+        params.lookStrength = max(0.0, min(1.0, params.lookStrength))
         return params
     }
     
@@ -219,7 +228,7 @@ struct FilterParameters: Codable, Equatable {
         
         // --- STAGE 3: GLOBAL POLISH (LAB) ---
         
-        // Legacy / advanced WB curve (simple UI uses UnderwaterDepthCurves.backgroundWhiteBalance).
+        // Legacy / advanced WB curve (simple UI leaves temp/tint neutral; AdaptiveWhiteBalance carries depth).
         if clampedDepth <= 45.0 {
             params.whiteBalanceTint = max(88.0, 100.0 - (clampedDepth - 10.0) * 0.55)
             params.whiteBalanceTemp = min(118.0, 100.0 + (clampedDepth - 10.0) * 0.45)

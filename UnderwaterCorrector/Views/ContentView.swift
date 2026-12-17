@@ -12,6 +12,7 @@
 import SwiftUI
 import PhotosUI
 import Photos
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var mediaManager = MediaManager.shared
@@ -21,6 +22,8 @@ struct ContentView: View {
     @State private var mediaFilter: PHPickerFilter = .any(of: [.images, .videos])
     @State private var isLoadingAsset = false
     @State private var showPhotoPicker = false // WORKAROUND: Use sheet presentation for PHPickerViewController
+    @State private var showFileImporter = false // Files app / iCloud Drive / external storage
+    @State private var fileImportError: String?
     @State private var triggerSave = false // Trigger save from toolbar
     
     var body: some View {
@@ -39,7 +42,7 @@ struct ContentView: View {
                 }
             }
             // STANDARD: Navigation title configuration
-            .navigationTitle("Underwater Corrector")
+            .navigationTitle(selectedAsset?.displayName ?? "Underwater Corrector")
             // STANDARD: Toolbar configuration - conditional based on editor state
             .toolbar {
                 // Show media selection toolbar items only when NOT in editor
@@ -74,6 +77,12 @@ struct ContentView: View {
                     // WORKAROUND: Use PHPickerViewController via sheet instead of PhotosPicker
                     // PhotosPicker has touch offset bug on Mac/iPad simulator - this fixes it
                     ToolbarItem(placement: .navigationBarTrailing) {
+                        Button(action: { showFileImporter = true }) {
+                            Label("Open File", systemImage: "folder")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) {
                         Button(action: { showPhotoPicker = true }) {
                             Label("Select Media", systemImage: "photo.on.rectangle")
                         }
@@ -83,7 +92,9 @@ struct ContentView: View {
                     // When in editor, show back button, help button, and save button
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button(action: {
+                            let wasFile = selectedAsset?.fileURL != nil
                             selectedAsset = nil
+                            if wasFile { MediaAsset.clearImportedFiles() }
                         }) {
                             Label("Back", systemImage: "chevron.left")
                         }
@@ -125,6 +136,54 @@ struct ContentView: View {
                 // Prevent AttributeGraph cycles by ensuring sheet content is stable
                 .interactiveDismissDisabled(false)
             }
+            // Files app / iCloud Drive / USB storage. The picked URL is security-scoped and
+            // only valid briefly, so MediaAsset.importFile copies it before the editor opens.
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: allowedFileTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    openFile(at: url)
+                case .failure(let error):
+                    fileImportError = error.localizedDescription
+                }
+            }
+            .alert("Couldn't Open File", isPresented: Binding(
+                get: { fileImportError != nil },
+                set: { if !$0 { fileImportError = nil } }
+            )) {
+                Button("OK", role: .cancel) { fileImportError = nil }
+            } message: {
+                Text(fileImportError ?? "")
+            }
+        }
+    }
+
+    /// File types offered by the importer, following the Photos/Videos filter menu.
+    private var allowedFileTypes: [UTType] {
+        if mediaFilter == .images { return [.image] }
+        if mediaFilter == .videos { return [.movie, .video] }
+        return MediaAsset.supportedImportTypes
+    }
+
+    @MainActor
+    private func openFile(at url: URL) {
+        guard !isLoadingAsset else { return }
+        isLoadingAsset = true
+        Task { @MainActor in
+            defer { isLoadingAsset = false }
+            do {
+                let asset = try await Task.detached(priority: .userInitiated) {
+                    try MediaAsset.importFile(from: url)
+                }.value
+                withAnimation { selectedAsset = asset }
+            } catch {
+                print("ContentView: file import failed: \(error)")
+                fileImportError = error.localizedDescription
+            }
         }
     }
     
@@ -139,17 +198,33 @@ struct ContentView: View {
                 .font(.title2)
                 .foregroundColor(.secondary)
             
-            // WORKAROUND: Use PHPickerViewController button instead of PhotosPicker
-            // PhotosPicker has touch offset bug on Mac/iPad simulator
-            Button(action: { showPhotoPicker = true }) {
-                Label("Select Media", systemImage: "photo.on.rectangle")
-                    .font(.headline)
-                    .padding()
-                    .background(Color.accentColor)
-                    .foregroundColor(.white)
-                    .cornerRadius(10)
+            HStack(spacing: 16) {
+                // WORKAROUND: Use PHPickerViewController button instead of PhotosPicker
+                // PhotosPicker has touch offset bug on Mac/iPad simulator
+                Button(action: { showPhotoPicker = true }) {
+                    Label("Photo Library", systemImage: "photo.on.rectangle")
+                        .font(.headline)
+                        .padding()
+                        .background(Color.accentColor)
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
+                }
+                .buttonStyle(.plain)
+
+                Button(action: { showFileImporter = true }) {
+                    Label("Open File", systemImage: "folder")
+                        .font(.headline)
+                        .padding()
+                        .background(Color(.secondarySystemFill))
+                        .foregroundColor(.primary)
+                        .cornerRadius(10)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
+
+            Text("Files app, iCloud Drive and external drives · HEIC, JPEG, PNG, RAW, MOV, MP4")
+                .font(.caption)
+                .foregroundColor(.secondary)
         }
         // STANDARD: Center content in available space
         .frame(maxWidth: .infinity, maxHeight: .infinity)

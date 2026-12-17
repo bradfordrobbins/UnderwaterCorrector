@@ -486,10 +486,9 @@ struct EditorView: View {
                 rebuildSemanticCompositeMask()
             }
             do {
-                let effectiveParams = parameters.withDepthCalculation()
                 let filtered = try await filterProcessor.processImage(
                     originalImage!,
-                    parameters: effectiveParams,
+                    parameters: parameters,
                     options: filterOptions,
                     semanticMask: semanticRawMask,
                     semanticCompositeMask: semanticFeatheredMask
@@ -708,8 +707,10 @@ struct EditorView: View {
             return
         }
         
-        // Apply depth-based calculation if depth is set
-        let effectiveParams = params.withDepthCalculation()
+        // Parameters come straight from the simple/advanced UI. Do not run
+        // withDepthCalculation() here: its ±5 snap-to-auto tolerance created
+        // dead zones in the Water Temp / Tint / Contrast sliders.
+        let effectiveParams = params
         let filterInputImage = image
         lastFilterWasDownscaled = asset.mediaType == .photo
             && fullResolutionImage != nil
@@ -769,6 +770,8 @@ struct EditorView: View {
         
     }
 
+    /// Preview-sized working copy (long edge ≤ 2048 px) for interactive slider updates.
+    /// Export re-runs the filter on `fullResolutionImage` at native size.
     @MainActor
     private func processingImage(from image: UIImage) -> UIImage {
         image.normalizedUp(maxPixelDimension: 2048)
@@ -798,7 +801,7 @@ struct EditorView: View {
                 do {
                     // Step 1: Process video with progress updates
                     let outputURL = try await videoProcessor.processVideo(
-                        asset: asset.phAsset,
+                        asset: asset,
                         parameters: parameters,
                         options: filterOptions
                     ) { progress, message in
@@ -844,7 +847,7 @@ struct EditorView: View {
                 }
                 
                 do {
-                    let effectiveParams = parameters.withDepthCalculation()
+                    let effectiveParams = parameters
                     if lastFilterWasDownscaled, let fullRes = fullResolutionImage {
                         // Reprocess full-res for export quality
                         showProgress = true
@@ -859,7 +862,10 @@ struct EditorView: View {
                             }
                         }
                         
-                        let exportImage = processingImage(from: fullRes)
+                        // Orientation-normalise only. Do NOT reuse processingImage(from:) here:
+                        // it caps the long edge at 2048 px for the live preview, which is what
+                        // made exports come out at a fraction of the original resolution.
+                        let exportImage = fullRes.normalizedUp()
                         
                         let fullResResult = try await filterProcessor.processImage(
                             exportImage,

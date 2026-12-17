@@ -53,12 +53,36 @@ targets:
           - $(inherited)
           - CI_SILENCE_GL_DEPRECATION=1
 
+  UnderwaterCorrectorTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: UnderwaterCorrectorTests
+      - path: RegressionImages
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - target: UnderwaterCorrector
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pbandjlogic.UnderwaterCorrectorTests
+        DEVELOPMENT_TEAM: FTS8QD7ABM
+        TARGETED_DEVICE_FAMILY: "2"
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+
 schemes:
   UnderwaterCorrector:
     build:
       targets:
         UnderwaterCorrector: all
+        UnderwaterCorrectorTests: [test]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - UnderwaterCorrectorTests
     archive:
       config: Release

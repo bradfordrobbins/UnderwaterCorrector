@@ -25,6 +25,8 @@ class VideoProcessor: ObservableObject {
     private let frameProcessingTimeoutSeconds: TimeInterval = 12
     private let exportMaxDimensionPhone: CGFloat = 1920
     private let exportMaxDimensionPad: CGFloat = 2048
+    /// Seconds between Vision subject-mask keyframes during export (matches editor preview).
+    private let maskKeyframeInterval: Double = 0.5
     
     init() {
         // Create CIContext with automatic color space handling
@@ -34,7 +36,7 @@ class VideoProcessor: ObservableObject {
     }
     
     func processVideo(
-        asset: PHAsset,
+        asset: MediaAsset,
         parameters: FilterParameters,
         options: FilterOptions = .default,
         onProgress: @escaping (Double, String) -> Void
@@ -42,9 +44,9 @@ class VideoProcessor: ObservableObject {
         isProcessing = true
         defer { isProcessing = false }
         
-        // Request AVAsset
+        // Request AVAsset (Photos library or local file)
         await MainActor.run { onProgress(0.05, "Loading video...") }
-        guard let avAsset = try? await requestAVAsset(for: asset) else {
+        guard let avAsset = await asset.loadAVAsset(deliveryMode: .highQualityFormat, timeoutSeconds: 30) else {
             print("VideoProcessor: ERROR - Failed to load AVAsset")
             throw VideoProcessorError.assetLoadFailed
         }
@@ -112,18 +114,6 @@ class VideoProcessor: ObservableObject {
         }
         
         return outputURL
-    }
-    
-    private func requestAVAsset(for asset: PHAsset) async throws -> AVAsset? {
-        return await withCheckedContinuation { continuation in
-            let options = PHVideoRequestOptions()
-            options.isNetworkAccessAllowed = true
-            options.deliveryMode = .highQualityFormat
-            
-            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
-                continuation.resume(returning: avAsset)
-            }
-        }
     }
     
     private func setupVideoWriter(
@@ -245,6 +235,13 @@ class VideoProcessor: ObservableObject {
         // Process video frames
         var consecutiveUnreadyFrames = 0
         let maxUnreadyFrames = 300 // About 10 seconds at 30fps
+
+        // Subject masks on keyframes (same cadence + EMA smoothing as the editor preview),
+        // so export matches what the user saw instead of silently dropping the subject path.
+        let maskSmoother = SemanticMaskTemporalSmoother()
+        var lastMaskKeyframeSeconds: Double = -1
+        var currentSubjectMask: CIImage?
+        var maskKeyframes = 0
         
         while reader.status == .reading {
             if let sampleBuffer = videoOutput.copyNextSampleBuffer() {
@@ -269,12 +266,37 @@ class VideoProcessor: ObservableObject {
                 
                 // Scale input to output size if needed
                 let scaledInput = scaledInputImageIfNeeded(ciImage, targetSize: outputSize)
+                let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+
+                if options.enableSemanticDualPipeline {
+                    let seconds = CMTimeGetSeconds(presentationTime)
+                    let needsKeyframe = lastMaskKeyframeSeconds < 0
+                        || !seconds.isFinite
+                        || abs(seconds - lastMaskKeyframeSeconds) >= maskKeyframeInterval
+                    if needsKeyframe {
+                        do {
+                            let result = try SemanticMaskProvider.shared.generateMaskSync(from: scaledInput)
+                            currentSubjectMask = maskSmoother.integrate(
+                                newMask: result.mask,
+                                extent: CGRect(origin: .zero, size: outputSize)
+                            )
+                            maskKeyframes += 1
+                        } catch SemanticMaskError.noForegroundFound {
+                            maskSmoother.reset()
+                            currentSubjectMask = nil
+                        } catch {
+                            print("VideoProcessor: mask keyframe failed: \(error.localizedDescription)")
+                        }
+                        lastMaskKeyframeSeconds = seconds.isFinite ? seconds : 0
+                    }
+                }
                 
                 // Apply full filter pipeline (matches preview) with timeout guard
                 let processedImage = try processCIImageWithTimeout(
                     scaledInput,
                     parameters: parameters,
-                    options: options
+                    options: options,
+                    semanticMask: currentSubjectMask
                 )
                 
                 // Allocate output pixel buffer
@@ -290,7 +312,6 @@ class VideoProcessor: ObservableObject {
                 let renderExtent = CGRect(origin: .zero, size: outputSize)
                 context.render(processedImage, to: renderedBuffer, bounds: renderExtent, colorSpace: colorSpace)
                 
-                let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
                 if videoInput.isReadyForMoreMediaData {
                     if !adaptor.append(renderedBuffer, withPresentationTime: presentationTime) {
                         print("VideoProcessor: Failed to append processed frame")
@@ -332,6 +353,9 @@ class VideoProcessor: ObservableObject {
         
         if reader.status == .reading {
             reader.cancelReading()
+        }
+        if options.enableSemanticDualPipeline {
+            print("VideoProcessor: \(frameCount) frames, \(maskKeyframes) subject-mask keyframes")
         }
     }
     
@@ -406,7 +430,8 @@ class VideoProcessor: ObservableObject {
     private func processCIImageWithTimeout(
         _ image: CIImage,
         parameters: FilterParameters,
-        options: FilterOptions
+        options: FilterOptions,
+        semanticMask: CIImage?
     ) throws -> CIImage {
         let semaphore = DispatchSemaphore(value: 0)
         var output: CIImage?
@@ -414,7 +439,8 @@ class VideoProcessor: ObservableObject {
             output = self.filterProcessor.processCIImageForVideo(
                 image,
                 parameters: parameters,
-                options: options
+                options: options,
+                semanticMask: semanticMask
             )
             semaphore.signal()
         }

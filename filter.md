@@ -1,356 +1,225 @@
 # UnderwaterCorrector — Filtering & Controls
 
-This document describes how images and video frames are corrected in **UnderwaterCorrector**, how the dual Vision-masked pipeline works, and how UI controls map to processing.
+This document describes how images and video frames are corrected in **UnderwaterCorrector**, how the Vision-masked dual pipeline works, and how UI controls map to processing.
 
 ---
 
 ## Overview
 
-The app corrects underwater photos and video using **Core Image** filters on the GPU. The default path is a **dual pipeline**:
+The app corrects underwater photos and video with **Core Image** on the GPU, in a **linear-light** working space. One correction runs for every frame:
 
-1. **Vision** segments foreground subjects (divers, fish, coral) from open water.
-2. **Background** and **foreground** each run a dedicated, predictable filter chain.
-3. Results are **composited** with a refined, feathered mask.
-4. Optional **post-composite polish** (clarity, sharpen, vignette) may run on the full image.
+1. **Shared adaptive white balance** — hue is decided once, for the whole frame, from the image itself (plus a depth prior).
+2. **Chroma denoise** proportional to the gain just applied.
+3. **Background path** (open water): veil removal → tone → blue/aqua HSL.
+4. **Foreground path** (subjects, only when Vision found one): red reconstruction → tone → vibrance → sharpen.
+5. **Composite** with a wide feathered mask → gamma → optional polish.
 
-Exposure fusion, dehazing, and CLAHE are **not** used on the dual-pipeline path. They were removed because they amplified sensor noise in low-contrast water (“purple snow,” “red rust”) and produced unstable results on subjects.
+The two paths differ in **tone and detail only**. Because hue is shared, a mask error shows up as a soft tonal transition rather than a colour halo at the seam.
 
-When no subject mask is found (or the mask is empty), dual pipeline still runs — **background pipeline only** on the full frame.
+Exposure fusion, CLAHE and the legacy global dehaze are **not** used in the editor. The former 33³ background LUT (additive warm/tint offsets) and the depth-only foreground red multiply were removed: offsets lifted blacks to brown and yellowed whites, and an uncapped `1 + depth × 0.028` red gain clipped skin and amplified red noise regardless of scene content.
 
-**Dual Pipeline off:** The **entire image** uses the same **background pipeline** as open water (WB, light dehaze, tone, blue/aqua HSL, mild gamma). The old multi-stage legacy chain (EF/CLAHE/global dehaze/smart vibrance) is no longer used in the editor.
+**Dual Pipeline off** (Advanced): no subject mask is used; the whole frame takes the background path after the shared WB.
+
+**Implementation:** `FilterProcessor.processUnified` in `UnderwaterCorrector/ViewModels/FilterProcessor.swift`.
 
 ---
 
-## Processing flow (dual pipeline)
+## Processing flow
 
 ```mermaid
 flowchart TD
-    A[Input image .up] --> B[Vision mask generation]
-    B --> C{Foreground in mask?}
-    C -->|No| D[Background pipeline on full frame]
-    C -->|Yes| E[Background + Foreground pipelines]
-    E --> F[Composite mask: erode → refine → feather]
-    F --> G[CIBlendWithMask]
-    D --> H[Optional shared polish]
-    G --> H
-    H --> I[Output]
+    A[Input image .up, linear working space] --> B[Vision subject mask]
+    A --> C[Shared adaptive white balance]
+    B -.subject weight.-> C
+    C --> D[Chroma denoise ∝ gain]
+    D --> E[Background: veil removal → tone → blue/aqua HSL]
+    D --> F{Subject mask?}
+    F -->|Yes| G[Foreground: red reconstruction → tone → vibrance → sharpen]
+    F -->|No| H[Result = background]
+    E --> I[CIBlendWithMask, feather ≈ 0.5% of long edge]
+    G --> I
+    I --> J[Gamma]
+    H --> J
+    J --> L[Look grade: red mix → hue-selective saturation → S-curve]
+    L --> M[Optional polish]
+    M --> K[Output]
 ```
 
-**Load order (photos):** When dual pipeline is enabled, the editor **generates the mask first**, then applies filters. That keeps the first preview consistent with reset and avoids running legacy full-frame processing before a mask exists.
+---
 
-**Implementation:** `FilterProcessor.processSemanticDualPipeline` in `UnderwaterCorrector/ViewModels/FilterProcessor.swift`.
+## 1. Shared adaptive white balance
+
+**Source:** `Processing/AdaptiveWhiteBalance.swift`, `Processing/SceneStatistics.swift`
+
+### Estimate
+
+- **Statistic:** shades-of-gray (Minkowski p = 6) over a 256 px analysis copy, in linear light.
+- **Weights:** subject-mask pixels 1.0; blue-dominant open water 0.35; pixels below ≈ sRGB 20 or above ≈ 90% luma excluded. Water is blue by nature, so letting it dominate would push the water to grey; subjects (sand, skin, gear, rock) carry the neutral evidence.
+- **Measured gains:** `(1/e_r)^β, 1, (1/e_b)^β` with β = 0.8 — a deliberate trace of the ambient cast so open water stays blue.
+- **Depth prior:** `r = 1 + offset × 0.020 × profileScale` (cap 3.0), `b = 1 − offset × 0.0035 × profileScale` (floor 0.5).
+- **Already-balanced guard:** if the measured R/B ratio is ≥ ~0.9 (strobe, pool, very shallow) the prior fades to 1. A strobe-lit subject at 30 m no longer gets pushed orange.
+- **Blend:** log-space mix of measured and prior by the **Auto White Balance** slider (0 = prior only, 1 = measured only, default 0.75).
+- **User Temp / Tint:** multiplicative gains on top — `r × (1 + 0.45 t)`, `b × (1 − 0.45 t)` for temp; `g × (1 − 0.30 m)`, `r,b × (1 + 0.15 m)` for tint.
+- **Clamps:** R ≤ 3.0, B ∈ [0.5, 1.5], G ≤ 1.6.
+
+### Apply
+
+Per-channel multiply (von Kries) in linear light with:
+
+- **Shadow pin:** gains fade to 1 below luma 0.008 so the noise floor stays neutral.
+- **Soft knee:** above 0.82 per channel, `k + (1−k)·u/(1+u)` rolls into 1.0 instead of clipping.
+
+Black stays black; neutral stays neutral; nothing is added, only scaled.
+
+Debug (`FilterOptions.debugGPU`): logs illuminant, measured, prior, balanced-confidence and final gains per run.
+
+---
+
+## 2. Chroma denoise
+
+**Source:** `Processing/ChromaDenoise.swift`
+
+Luma from the original, chroma from a Gaussian-blurred copy (radius ≈ 0.15% of long edge). Strength `= min(0.85, (maxGain − 1) / 1.5)` — nothing at 1×, full at ~2.5×. Removes the coloured speckle that red gain exposes without softening detail.
+
+---
+
+## 3. Background path (open water)
+
+**Source:** `Processing/SemanticBackgroundPipeline.swift`, `Processing/VeilRemoval.swift`, `Processing/DisplayGammaTone.swift`
+
+| Step | What |
+|------|------|
+| Veil removal | `J = (I − h·A) / (1 − h)` in linear light. `A` = weighted mean of lit, blue/cyan, non-subject pixels; `h` = **Veil Removal %** / 100 (cap 0.30). Water-coloured pixels are unchanged; darker objects gain contrast against the veil. Replaces the old per-pixel `min(R,G)` "dehaze", which was a tone curve, not a transmission estimate. |
+| Shadow / highlight | `CIHighlightShadowAdjust`, radius 0 (per-pixel curve, no halos) |
+| Contrast | `CIColorControls` wrapped in linear→sRGB→linear so it pivots on display mid-grey rather than 73% brightness |
+| Blue/aqua HSL | Chroma × **Blue Saturation**, luminance × depth-curve `blueLuminance`, on blue/cyan pixels only |
+
+---
+
+## 4. Foreground path (subjects)
+
+**Source:** `Processing/SemanticForegroundPipeline.swift`, `Processing/RedChannelReconstruction.swift`
+
+| Step | What |
+|------|------|
+| Red reconstruction | Ancuti 2018: `R' = R + α (Ḡ − R̄)(1 − R) G`, and the same for blue in green water. Ḡ, R̄ are measured over the subject region after the shared WB. Self-limits through `(1 − R)`, vanishes when the region is already balanced, shadow-pinned. α = **Red Recovery** slider (default 1.0). |
+| Shadow / highlight | Foreground column sliders |
+| Contrast | Display-gamma contrast (Foreground column) |
+| Vibrance | `CIVibrance` amount `(saturation − 1) × 1.2` — lifts muted colour, leaves already-vivid colour |
+| Sharpen | `CIUnsharpMask`, radius ≈ 0.1% of long edge, intensity from slider |
+
+---
+
+## 5. Composite
+
+`CIBlendWithMask` with mask white = foreground. The composite mask is built by `SemanticMaskProvider.compositeMask`:
+
+| Mask Refinement toggle | Steps |
+|------------------------|-------|
+| **On** (default) | erode ≈ 0.1% of long edge → carve lit water pockets → feather |
+| **Off** | feather only |
+
+Feather radius is **≈ 0.5% of the long edge** (10 px at 2048), always applied. With hue shared between the two paths a wide tonal blend is safe and hides Vision's boundary error.
+
+---
+
+## 6. Look grade
+
+`UnderwaterLook.apply` runs on the corrected composite, in **display gamma** (wrapped in linear → sRGB → linear), and is what the commercial "underwater LUTs" do on top of a white-balanced image, written out as three strength-scaled operations instead of a baked 3D table. One slider, **Look Strength** `s` (0–1, default 0.6); `s = 0` is an exact identity.
+
+| Step | Operation | At `s = 1` |
+|------|-----------|-----------|
+| Red mix | `R' = R + m·(G − B)` — neutral-preserving cross-channel term. Yellow/green-leaning pixels (skin, sand, coral that lost red) regain red; blue-leaning pixels (water) lose a little and read as deeper blue. This is the hue split a per-channel gain cannot do. | `m = 0.45` |
+| Hue-selective saturation | Saturation about luma, gain `1 + (base + warm·W + water·Wt)·vibrance·gates`. `W` is a window around 20° (±35…75°), `Wt` around 200° (±30…60°). `vibrance = 1 − 0.6·sat` protects already-saturated colour; luma gate drops near-black / near-white; a chroma gate (`sat` 0.04→0.14) keeps near-neutrals (grey sharks, wetsuits) out of the hue boosts. | base 0.08, warm 0.55, water 0.22 |
+| S-curve | Luma blended toward `smoothstep(x)`, chroma preserved by scaling RGB. 0 → 0 and 1 → 1 exactly. | blend 0.40 (mid-grey slope ≈ 1.2) |
+
+Why a separate stage: the correction is tuned conservative on purpose (partial gain, water weight, clamps) so open water stays blue and masks don't halo. That leaves images accurate but flat next to a LUT. The look restores the punch without touching the illuminant decision, so it cannot reintroduce the old LUT's black-point and white-point drift.
 
 ---
 
 ## Subject mask (Vision)
 
-**Source:** `SemanticMaskProvider.swift`
+**Source:** `Processing/SemanticMaskProvider.swift`
 
-### Generation
+Vision analyses a copy ≤ **1536 px**, then the mask is scaled to full resolution.
 
-Vision analyzes a downscaled copy of the image (max dimension **1536 px**), then scales the mask to full resolution.
-
-| Priority | Source | Typical use |
-|----------|--------|-------------|
+| Priority | Source | Notes |
+|----------|--------|-------|
 | 1 | `VNGenerateForegroundInstanceMaskRequest` | Divers, fish, distinct objects |
-| 2 | Instance mask buffer (binarized) | When instance list is empty but buffer has data |
-| 3 | Underwater color heuristic | Warm/saturated subjects vs blue water |
-| 4 | Person segmentation | People |
-| 5 | Objectness / attention saliency | Last resort (no bounding boxes) |
+| 2 | Instance mask buffer (binarised) | When the instance list is empty but the buffer has data |
+| 3 | Person segmentation | Trained model; tried before the heuristic |
+| 4 | Underwater colour heuristic | Warmth + saturation score → Otsu → morphology. **Accepted only if** the region's mean score exceeds the rest of the frame by ≥ 0.10 — Otsu always finds a split, and on an empty reef that split used to become a random "subject". |
+| 5 | Objectness / attention saliency | Last resort |
 
-The **raw mask** is stored for filtering. A **composite mask** (refine → erode → feather) is used for blending and the green debug overlay.
+`maskContainsForeground` reads coverage as linear floats (≥ 0.5% of the frame).
 
-### Mask refinement (optional)
+**Video (editor preview):** Vision runs on keyframes every **0.5 s**; between keyframes the last mask is reused and new keyframes are EMA-blended (`SemanticMaskTemporalSmoother`, α ≈ 0.35).
 
-**Toggle:** Advanced → **Mask Refinement (Water Gaps)** (`FilterOptions.enableSemanticMaskRefinement`, default **on**).
-
-When enabled, a custom kernel carves **lit blue/cyan water pockets** out of the subject mask (arm openings, hose loops, gaps between body and gear). It avoids eroding the outer silhouette so wetsuits stay included.
-
-**Composite mask steps** (order matters):
-
-| Mask Refinement toggle | Steps applied |
-|------------------------|---------------|
-| **Off** | Align only (raw Vision silhouette, no erosion, pocket carve, or feather) |
-| **On** | Align → erode **1.5 px** → blue-water pocket carve → feather **2.0 px** |
-
-Toggling refinement now re-runs the filter (not just the green overlay). With refinement off, open-water gaps between arms may stay on the foreground path; with it on, those pockets route to the background path.
-
-**Debug:** Toolbar mask overlay button shows the composite mask in green.
-
----
-
-## Background pipeline (open water)
-
-**Sources:** `FilterProcessor.processOpenWaterBackground`, `UnderwaterBackgroundLUT.swift`, `UnderwaterColorCurves.swift`, `UnderwaterDepthCurves.swift`, `SemanticBackgroundPipeline.swift`
-
-Runs on **open-water mask pixels** (dual pipeline on) or the **full frame** (dual pipeline off).
-
-```mermaid
-flowchart LR
-    A[Input] --> B[33³ Color LUT]
-    B --> C[Dehaze]
-    C --> D[Tone]
-    D --> E[Gamma]
-    E --> G[Output]
-```
-
-| Step | Code | What it does |
-|------|------|--------------|
-| 1 | `UnderwaterBackgroundLUT` | **33³ RGB LUT** via `CIColorCubeWithColorSpace` — warm, tint, aqua, blue sat/lum baked in |
-| 2 | `UnderwaterDehazePipeline` | Light dehaze when `backgroundDehazeIntensity > 0` |
-| 3 | `SemanticBackgroundPipeline.applyTone` | Shadow, highlight protect, contrast only |
-| 4 | `CIGammaAdjust` | If `gamma ≠ 100` |
-
-**Replaced:** `CITemperatureAndTint` + separate blue/aqua kernel (too weak for Water Temp/Tint sliders).
-
----
-
-### UI settings → LUT
-
-| UI control | Effect on LUT |
-|------------|----------------|
-| **Depth (ft)** | Base `warmStrength`, auto temp/tint anchors, blue sat/lum, dehaze |
-| **Water Type** | `UnderwaterProfileCurves` — warm scale, tint bias, aqua mix, sat/lum scale |
-| **Water Temp (K)** | Higher K → warmer water (lower K → cooler/bluer), Lightroom-style |
-| **Water Tint** | Higher → magenta (less green); lower → green |
-| **Blue Saturation** | `backgroundSaturationScale` in LUT water-mask sat |
-| **Shadow / Highlight / Contrast** | Post-LUT tone step only |
-
-LUT cubes are **cached** (~24 entries) keyed by depth, profile, temp, tint, blue sat/lum.
-
-**Color space:** `CIColorCubeWithColorSpace` receives `inputColorSpace` from `UnderwaterBackgroundLUT.resolvedColorSpace(for:)` — the `CIImage.colorSpace` of the frame being corrected (Display P3 for most iPhone photos/video, sRGB when embedded). Do not hard-code sRGB on wide-gamut input; that causes fluorescent or clipped blues. Pipeline entry points attach color space explicitly: `UIImage.ciImageForPipeline()`, `FilterProcessor.processImage`, and video `CIImage(cvPixelBuffer:)`.
-
----
-
-### LUT data sources
-
-1. **`UnderwaterDepthCurves`** — depth formulas for tone, blue sat/lum, dehaze, auto WB anchors  
-2. **`UnderwaterProfileCurves`** — per–water-type multipliers (Caribbean, Temperate, Freshwater, Pool)  
-3. **`UnderwaterColorCurves.backgroundLUTInputs`** — merges depth + profile + UI temp/tint + slider scales  
-4. **`UnderwaterBackgroundLUT.generateCubeData`** — samples `mapPixel()` at 33³ RGB lattice  
-
----
-
-### LUT input math (`UnderwaterColorCurves`)
-
-**Water Type** sets per-profile anchors (`UnderwaterProfileCurves.lutAnchor`): auto temp/tint, blue sat/lum curves, dehaze gate, and LUT scales.
-
-**Water Temp / Tint** drive the LUT **absolutely** (not tiny deltas from auto):
-
-```
-uiWarm  = ((whiteBalanceTemp - 100) / 100) × 0.58 × profile.warmLUTScale
-uiTint  = -((whiteBalanceTint - 100) / 100) × 0.62 × profile.tintLUTScale
-depthWarm = min(0.32, 0.06 + depthOffset × 0.0026) × profile.warmLUTScale
-warmStrength = clamp(depthWarm + uiWarm, 0.04, 0.92)
-tintBias = clamp(uiTint, -0.55, 0.55)
-```
-
-`blueSaturation` / `blueLuminance` come from depth + profile anchors (Background column sliders).
-
-Display Kelvin (Lightroom-style): `6500 + ((wbTemp - 100) / 100) × 3000` — **lower K = cooler/bluer**, **higher K = warmer**. Slider **3500–9000 K**; tint **+ = magenta**, **− = green**.
-
----
-
-### Per-pixel LUT mapping (`mapPixel`)
-
-For each RGB cube cell \([0,1]^3\):
-
-**Global (all pixels):**
-
-```
-R += warm × (0.14 - R×0.10);  G += warm × (0.07 - G×0.04);  B -= warm × B×0.18
-R += tint×(-0.10);  G += tint×0.14;  B += tint×(-0.06)
-```
-
-**Water mask** `w` (blue/cyan dominance, same as former kernel):
-
-```
-w = max(smoothstep(B-max(R,G)), smoothstep(G-R on cyan) × 0.9)
-```
-
-**On water pixels:**
-
-- Chroma × `blueSaturation`, luminance × `blueLuminance`  
-- Aqua: boost G, trim R, restore B (strength from `aquaGreenMix`)
-
----
-
-### Depth curves (tone + dehaze, post-LUT)
-
-```
-shadow         = min(0.25, 0.05 + depthOffset × 0.0020)
-highlight      = min(0.65, 0.38 + depthOffset × 0.0015)
-contrast       = min(1.08, max(0.95, contrast_depth / 100))
-blueSaturation = max(0.85, 1.0 - depthOffset × 0.0015)
-blueLuminance  = min(1.25, 1.05 + max(0, depth-10) × 0.0030)
-dehazePercent  = min(6, max(0, (depth-50) × 0.08))
-```
-
----
-
-### Water Type anchors (`UnderwaterProfileCurves.lutAnchor`)
-
-Each profile changes auto **temp/tint**, **blue sat/lum** curves, **dehaze** timing, and LUT strength. Example at **40 ft**:
-
-| Profile | Auto temp (internal) | Blue sat | Blue lum | LUT warm scale |
-|---------|----------------------|----------|----------|----------------|
-| Caribbean Warm | ~115 | ~0.98 | ~1.15 | 1.0 |
-| Temperate Sea | ~124 | ~0.94 | ~1.19 | 1.18 |
-| Freshwater | ~109 | ~1.00 | ~1.12 | 0.88 |
-| Pool | ~104 | ~1.05 | ~1.22 | 0.68 |
-
----
-
-### Data flow (simple mode)
-
-```
-Depth + Water Type → syncFromDepthCurve() → sliders
-toFilterParameters() → processOpenWaterBackground()
-  → UnderwaterBackgroundLUT.apply (CIColorCubeWithColorSpace)
-  → dehaze → applyTone → gamma
-```
-
----
-
-## Foreground pipeline (subjects)
-
-**Source:** `SemanticForegroundPipeline.swift`
-
-Subjects get a **direct-drive** chain: matrix math and standard adjustment filters only (fast, stable, no LAB fusion).
-
-| Step | Filter | Behavior |
-|------|--------|----------|
-| 1 | `CIColorMatrix` | Red `1.0 + depth_ft × 0.028`; green/blue attenuate with depth (subjects stay warm, not cyan) |
-| 2 | `CIHighlightShadowAdjust` | Shadow lift from UI; highlight protect from UI |
-| 3 | `CIColorControls` | Contrast from UI; saturation slider splits warm matrix (step 1) + mild uniform sat (avoids cyan pump) |
-| 4 | `CIUnsharpMask` | radius **2.0**, intensity from UI |
-
-Dual pipeline **does not** run depth-aware aggressive correction, RGB multipliers, or smart vibrance on subjects — keeps water tools off foreground pixels.
-
-**Shadow lift** replaces exposure fusion for lifting dark crevices on coral and gear without washing highlights.
-
----
-
-## Compositing
-
-`CIBlendWithMask`:
-
-- **Mask = white** → foreground (subject) path  
-- **Mask = black** → background (open water) path  
-
-Because the mask is feathered (~2 px), sharp subject detail blends into smooth water without hard halos.
-
----
-
-## Post-composite polish (optional)
-
-After blending, **shared polish** may run on the **full** image if enabled in simple or Advanced UI:
-
-- Clarity (local contrast via unsharp-style processing)
-- Sharpen
-- Vignette
-
-Defaults keep these **off** to avoid edge halos. Subject sharpening is already applied in the foreground pipeline.
+**Video (export):** `VideoProcessor` now runs the same keyframe + EMA scheme during export and passes the mask to `processCIImageForVideo`, so exported video matches the preview. Previously export silently dropped the subject path.
 
 ---
 
 ## Simple controls (left rail)
 
-Mapped via `SimpleFilterSettings` → `FilterParameters` / `FilterOptions`.
+`SimpleFilterSettings` → `FilterParameters`. **No tolerance snapping:** the editor no longer calls `withDepthCalculation()` on the way to the processor, which used to create ±5-unit dead zones in Water Temp, Tint and Foreground Contrast.
 
 ### Scene
 
 | Control | Range | Effect |
 |---------|-------|--------|
-| **Depth (ft)** | 10–150 (default **40**) | Split curves: water WB + background dehaze/blue HSL + foreground red matrix & tone |
-| **Water Type** | Caribbean Warm, Temperate Sea, Freshwater, Pool | LUT profile modifiers + auto WB anchors |
+| **Depth (ft)** | 10–150 | WB prior, veil default, tone-curve defaults |
+| **Water Type** | Caribbean Warm, Temperate Sea, Freshwater, Pool | Prior strength, blue sat/lum curves, veil defaults |
+| **Water Temp** | 3500–9000 K | Multiplicative R/B gain on the shared WB; higher = warmer |
+| **Water Tint** | −80 … +80 | Multiplicative G vs R/B gain; + = magenta |
+| **Auto White Balance** | 0–1 | 0 = depth prior only, 1 = measured only |
 
-Changing depth or water type calls `syncFromDepthCurve()` (see **Depth → sliders** below).
+Changing depth or water type calls `syncFromDepthCurve()`, which resets the column sliders and the veil default and returns Water Temp / Tint to neutral — they are manual trims on top of the adaptive WB, which already carries the depth prior.
 
 ### Background column
 
-Used for **all pixels** when dual pipeline is **off**, and for **open water only** when dual is **on**.
+| Control | Range | Depth default |
+|---------|-------|---------------|
+| **Veil Removal %** | 0–30 | 0 until the profile's `dehazeStart`, then slope × depth (Caribbean: 0 at 25 ft, 12 cap) |
+| **Shadow Lift** | 0–0.4 | ~0.11 at 40 ft |
+| **Highlight** | 0–0.8 | ~0.43 at 40 ft |
+| **Contrast** | 0.95–1.15 | ~1.05 at 40 ft |
+| **Blue Saturation** | 0.80–1.10 | eases toward 0.85 at depth |
 
-| Control | Range | Depth auto (via `backgroundToneFromDepth`) |
-|---------|-------|---------------------------------------------|
-| **Shadow Lift** | 0–0.4 | ~7% at 20 ft → ~11% at 40 ft → caps at 25% (counters contrast darkening) |
-| **Highlight** | 0–0.8 | Rises with depth (protect bright water / limit wash-out) |
-| **Contrast** | 0.95–1.15 | ~1.02 at 20 ft → ~1.05 at 40 ft (floor 0.95 for airy shallows) |
-| **Blue Saturation** | 0.80–1.10 | Blue/cyan chroma; auto eases toward **0.85** at depth (airier, less dense) |
+### Foreground column (needs a subject mask)
 
-### Open Water (top of rail)
+| Control | Range | Default |
+|---------|-------|---------|
+| **Red Recovery** | 0–2 | 1.0 |
+| **Shadow Lift** | 0–0.6 | ~0.28 |
+| **Highlight** | 0–0.8 | ~0.50 |
+| **Contrast** | 100–155 | ~105 |
+| **Saturation** | 1.0–1.5 | ~1.13 (vibrance) |
+| **Sharpen** | 0–1 | 0.5 |
 
-| Control | Range | Effect |
-|---------|-------|--------|
-| **Water Temp** | 3500–9000 K | LUT warmth — **higher K = warmer** water, **lower K = cooler/bluer** |
-| **Water Tint** | −80 … +80 | LUT tint — **+ = magenta** (reduce green cast), **− = green** |
+### Look
 
-**Water Temp / Tint:** Drive the **background LUT**. Matches Lightroom-style slider direction (not the old inverted Kelvin mapping).
-
-### Foreground column (dual pipeline **on** only)
-
-| Control | Range | Default | Effect |
-|---------|-------|---------|--------|
-| **Shadow Lift** | 0–0.6 | 0.28 | `CIHighlightShadowAdjust.shadowAmount` on foreground |
-| **Highlight** | 0–0.8 | 0.50 | Highlight protect: `highlightAmount = 1.0 − (value × 0.5)` |
-
-### Optional polish
-
-| Control | Effect |
-|---------|--------|
-| **Enable clarity / sharpen / vignette** | Master toggle for post-composite polish |
-| Clarity, Sharpen, Vignette, Vignette Radius | Applied after dual-pipeline blend |
+| Control | Range | Default |
+|---------|-------|---------|
+| **Look Strength** | 0–1 | 0.6 — correction only ← → warm pop, richer water, S-curve |
 
 ---
 
 ## Advanced panel (right rail)
 
-### Semantic Pipeline
-
 | Toggle | Default | Effect |
 |--------|---------|--------|
-| **Dual Pipeline (Vision Mask)** | On | Mask split: background + foreground paths; **off** → full frame background pipeline |
-| **Mask Refinement (Water Gaps)** | On | Carve water pockets from mask before composite |
+| **Dual Pipeline (Vision Mask)** | On | Off → no subject mask; whole frame takes the background path |
+| **Mask Refinement** | On | Erode + water-pocket carve before feathering |
 
-### Debugging (legacy single-pipeline only)
-
-These step toggles apply **only when Dual Pipeline is off**. With dual pipeline on (default), correction uses the fixed background + foreground Core Image paths; toggling dehaze, EF, or CLAHE here has no effect.
-
-The Advanced **Filter Parameters** sliders (depth, dehaze %, EF %, etc.) still sync to `FilterParameters`, but simple mode zeros dehaze/EF/CLAHE strengths — legacy steps also require non-zero slider values to run.
-
-**Optional polish** (simple rail) maps to post-composite clarity/sharpen/vignette and works in both modes when enabled.
+The legacy step toggles (dehaze, EF, CLAHE, depth-aware, RGB multipliers …) only affect `runPipelineStages`, which the editor no longer calls.
 
 ---
 
-## Open-water fallback (dual pipeline on)
+## Regression grid
 
-If Vision finds **no foreground** (nil mask, empty mask, or `noForegroundFound`):
+`scripts/regression_grid.sh [output_dir] [simulator]` renders every image in `RegressionImages/` through the editor path (normalise → Vision mask → `processImage`) at 40 ft / 15 ft / 80 ft plus the mask overlay, and writes `<name>_grid.png` and `contact_sheet.png`. See `RegressionImages/README.md` for the scene set to collect.
 
-- Processing runs **`processOpenWaterOnly`** — background pipeline on the **entire** image.
-- **Legacy** EF/CLAHE/dehaze is **not** applied.
-
-This prevents empty blue-water shots from triggering “purple snow” legacy processing.
-
-**Legacy fallback** applies only when the user disables **Dual Pipeline (Vision Mask)** in Advanced.
-
----
-
-## Parameter mapping reference
-
-| UI / `FilterParameters` | Dual pipeline usage |
-|-------------------------|---------------------|
-| `depth` | Foreground color matrix (red up, blue down with depth); background WB curve |
-| `whiteBalanceTemp` / `whiteBalanceTint` | Background white balance (via Kelvin + tint sliders) |
-| `shadowAmount` | Foreground shadow lift |
-| `highlightAmount` | Foreground highlight protect |
-| `contrast` | Foreground contrast (`contrast / 100`, clamped 1.0–1.5) |
-| `backgroundDehazeIntensity` | Depth-scaled open-water dehaze (0–6% cap, after 50 ft) |
-| `backgroundBlueLuminanceScale` | Depth-scaled blue/cyan luminance (no UI slider yet) |
-| `dehazingIntensity` | Forced **0** in simple mode (legacy full-frame dehaze) |
-| `exposureFusionStrength` | Forced **0** in simple mode |
-| `claheStrength` | Forced **0** in simple mode |
-| `openWaterClarityEnabled` | Forced **off** in simple mode |
-| `clarity`, `sharpening`, `vignette*` | Post-composite polish only |
+`UnderwaterCorrectorTests/PipelineBehaviourTests.swift` pins the invariants with synthetic frames: kernels compile, black stays black, a blue cast is reduced (not re-tinted), a neutral frame at 100 ft is left alone, the simple sliders round-trip without dead zones, and the look stage is an identity at 0, keeps greys/black/white fixed at 1, warms warm hues and deepens water.
 
 ---
 
@@ -358,69 +227,32 @@ This prevents empty blue-water shots from triggering “purple snow” legacy pr
 
 | File | Role |
 |------|------|
-| `ViewModels/FilterProcessor.swift` | Orchestration, legacy pipeline, compositing, polish |
-| `Processing/SemanticMaskProvider.swift` | Vision masks, refinement, composite mask |
-| `Processing/UnderwaterBackgroundLUT.swift` | 33³ background color LUT generate + apply |
-| `Processing/UnderwaterColorCurves.swift` | LUT inputs from depth + profile + UI |
-| `Processing/SemanticBackgroundPipeline.swift` | Post-LUT tone (shadow/contrast) |
-| `Processing/UnderwaterDepthCurves.swift` | Depth curves, profile modifiers, dehaze |
-| `Processing/SemanticMaskTemporalSmoother.swift` | Video mask EMA between keyframes |
-| `Processing/SemanticForegroundPipeline.swift` | Subject direct-drive chain |
-| `Models/FilterParameters.swift` | Depth curves, validation |
-| `Models/FilterOptions.swift` | Feature toggles |
-| `Views/SimpleControlsView.swift` | Simple control layout |
-| `Views/ControlPanelView.swift` | Advanced / semantic toggles |
-| `Views/EditorView.swift` | Mask-before-filter load order, overlay |
+| `ViewModels/FilterProcessor.swift` | `processUnified` orchestration, compositing, polish (legacy chain retained but unused) |
+| `Processing/AdaptiveWhiteBalance.swift` | Illuminant estimate, prior, user gains, apply kernel |
+| `Processing/SceneStatistics.swift` | Weighted mean / p-norm readback |
+| `Processing/ChromaDenoise.swift` | Chroma-only smoothing |
+| `Processing/VeilRemoval.swift` | Veiling-light estimate and subtraction |
+| `Processing/DisplayGammaTone.swift` | Display-gamma contrast, shadow/highlight |
+| `Processing/RedChannelReconstruction.swift` | Ancuti red/blue compensation |
+| `Processing/SemanticBackgroundPipeline.swift` | Background tone + blue/aqua HSL |
+| `Processing/SemanticForegroundPipeline.swift` | Subject chain |
+| `Processing/UnderwaterLook.swift` | Post-correction look grade (red mix, hue-selective saturation, S-curve) |
+| `Processing/SemanticMaskProvider.swift` | Vision masks, fallback order, acceptance test, composite mask |
+| `Processing/UnderwaterDepthCurves.swift` | Depth / profile curves (tone, blue HSL, veil default) |
+| `Models/FilterParameters.swift`, `Models/SimpleFilterSettings.swift` | Parameters and simple-UI mapping |
+| `ViewModels/VideoProcessor.swift` | Export with keyframed masks |
 
 ---
 
 ## Design rationale (short)
 
-| Avoid on open water | Why |
-|---------------------|-----|
-| CLAHE | Hunts contrast in uniform blue → noise |
-| Heavy dehaze / global dehaze | Crushes blacks, color shifts on uniform water |
-| Exposure fusion | Lifts shadows globally → milky water |
-
-| Use on subjects | Why |
-|-----------------|-----|
-| Depth-based red matrix | Predictable compensation for red attenuation |
-| Shadow lift | Targeted lift without global EF |
-| Mask isolation | Subject edits do not corrupt background water |
-
----
-
-## Video notes
-
-**Preview (editor):**
-
-- Vision runs on **keyframes** every **0.5 s** of timeline position (scrub or playback), not every frame.
-- Between keyframes the last mask is reused; new keyframes are blended with an **EMA** (`SemanticMaskTemporalSmoother`, α ≈ **0.35**) to reduce edge pulsing.
-- Filter + composite still run per displayed frame (GPU Core Image only on those frames).
-
-**Export (`VideoProcessor`):**
-
-- Export does not yet pass semantic masks; frames use the **legacy** `runPipelineStages` path unless extended later.
-
-**Thermal / performance:** Per-frame `VNGenerateForegroundInstanceMaskRequest` at 30–60 fps would stress the Neural Engine. Keyframing limits Vision to ~2 runs/second during continuous playback; scrubbing jumps may trigger extra keyframes when the timeline moves ≥ 0.5 s.
-
----
-
-## Depth → sliders (`syncFromDepthCurve`)
-
-When depth or water type changes, `SimpleFilterSettings.syncFromDepthCurve()` updates **two curves** via `UnderwaterDepthCurves`:
-
-| Target | Source |
-|--------|--------|
-| Water temp / tint | `UnderwaterDepthCurves.backgroundWhiteBalance` |
-| Background shadow, highlight, contrast, blue saturation | `UnderwaterDepthCurves.background` |
-| Background dehaze %, blue luminance | Same curve → `backgroundDehazeIntensity` / `backgroundBlueLuminanceScale` in `toFilterParameters()` |
-| Foreground shadow, highlight, contrast, saturation | `UnderwaterDepthCurves.foreground` |
-
-Manual tweaks to column sliders are kept until the user moves **Depth** or **Water Type** again.
-
----
-
-## Future work
-
-- **Mask refinement** — Improve pocket-carve kernel (arm gaps, hoses), erosion strength, and feather so refinement off/on is predictable on busy scenes; tune subject vs water color heuristics in `refineSubjectMask`.
+| Decision | Why |
+|----------|-----|
+| One WB for the whole frame | Hue seams at the mask edge are the most visible artefact; tone seams are not |
+| Multiplicative gains, not offsets | Offsets lift blacks and tint whites; gains preserve both |
+| Measured + prior, not depth alone | Distance to subject, strobes and water type matter more than depth |
+| Red reconstruction, not red multiply | Rebuilds from green instead of scaling noise; self-limiting |
+| Chroma-only denoise | Gain exposes chroma noise; luma detail must survive |
+| Contrast in display gamma | Linear-space pivot darkens dark frames |
+| Veil subtraction | Models the actual degradation; per-pixel `min(R,G)` did not |
+| Wide feather | Cheapest way to hide Vision's boundary error once hue is shared |

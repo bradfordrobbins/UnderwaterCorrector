@@ -2,78 +2,77 @@
 //  SemanticForegroundPipeline.swift
 //  UnderwaterCorrector
 //
-//  Fast, predictable Core Image foreground path for Vision-masked dual pipeline.
-//  Replaces exposure fusion / dehaze / UDCP on subject pixels.
+//  Subject path for the Vision-masked dual pipeline. Runs AFTER the shared
+//  adaptive white balance, so it only adds what subjects need beyond water:
+//  content-driven red reconstruction, shadow lift, contrast, vibrance, sharpen.
+//  No hue transform lives here that the background does not also get — that
+//  keeps the composite seam free of colour halos.
 //
 
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
 struct DirectDriveParameters: Equatable {
-    var depth: Float
     var shadowLift: Float
     var highlightProtect: Float
     var contrast: Float
     var saturation: Float
     var sharpenIntensity: Float
+    var redRecovery: Float
 
     static func from(_ params: FilterParameters) -> DirectDriveParameters {
-        let depthFeet = Float(params.depth ?? 40.0)
-        let contrastScale = Float(min(1.5, max(1.0, params.contrast / 100.0)))
-        let saturationScale = Float(params.foregroundSaturationScale)
-
-        return DirectDriveParameters(
-            depth: max(0, depthFeet),
+        DirectDriveParameters(
             shadowLift: Float(params.shadowAmount),
             highlightProtect: Float(params.highlightAmount),
-            contrast: contrastScale,
-            saturation: saturationScale,
-            sharpenIntensity: Float(params.foregroundSharpenIntensity)
+            contrast: Float(min(1.5, max(1.0, params.contrast / 100.0))),
+            saturation: Float(params.foregroundSaturationScale),
+            sharpenIntensity: Float(params.foregroundSharpenIntensity),
+            redRecovery: Float(params.foregroundRedRecovery)
         )
     }
 }
 
 enum SemanticForegroundPipeline {
-    /// Depth-based red injection → shadow lift → contrast/saturation → unsharp mask.
-    static func apply(to image: CIImage, params: DirectDriveParameters) -> CIImage {
+    /// Red reconstruction → shadow lift → contrast (display gamma) → vibrance → unsharp mask.
+    static func apply(
+        to image: CIImage,
+        params: DirectDriveParameters,
+        redReconstruction: RedReconstructionParameters
+    ) -> CIImage {
         var currentImage = image
+        let extent = image.extent
 
-        // 1. Depth + saturation warm matrix (uniform CIColorControls saturation amplifies cyan on subjects)
-        let depth = CGFloat(max(0, params.depth))
-        let satExcess = CGFloat(max(0, params.saturation - 1.0))
-        let redBoostFactor = 1.0 + depth * 0.028 + satExcess * 0.14
-        let greenScale = max(0.88, 1.0 - depth * 0.0015 - satExcess * 0.04)
-        let blueScale = max(0.75, 1.0 - depth * 0.005 - satExcess * 0.12)
+        // 1. Content-driven red (and blue, in green water) reconstruction.
+        currentImage = RedChannelReconstruction.apply(to: currentImage, params: redReconstruction)
 
-        let colorMatrix = CIFilter.colorMatrix()
-        colorMatrix.inputImage = currentImage
-        colorMatrix.rVector = CIVector(x: redBoostFactor, y: 0, z: 0, w: 0)
-        colorMatrix.gVector = CIVector(x: 0, y: greenScale, z: 0, w: 0)
-        colorMatrix.bVector = CIVector(x: 0, y: 0, z: blueScale, w: 0)
-        colorMatrix.aVector = CIVector(x: 0, y: 0, z: 0, w: 1.0)
-        currentImage = colorMatrix.outputImage ?? currentImage
+        // 2. Shadow lift / highlight protect.
+        currentImage = DisplayGammaTone.applyShadowHighlight(
+            to: currentImage,
+            shadowLift: params.shadowLift,
+            highlightProtect: params.highlightProtect
+        )
 
-        // 2. Shadow boosting (CIHighlightShadowAdjust) — replaces exposure fusion
-        let shadowAdjust = CIFilter.highlightShadowAdjust()
-        shadowAdjust.inputImage = currentImage
-        shadowAdjust.shadowAmount = params.shadowLift
-        shadowAdjust.highlightAmount = 1.0 - (params.highlightProtect * 0.5)
-        currentImage = shadowAdjust.outputImage ?? currentImage
+        // 3. Contrast about perceptual mid-grey.
+        currentImage = DisplayGammaTone.applyContrast(to: currentImage, contrast: params.contrast)
 
-        // 3. Contrast + mild uniform saturation (most chroma lift is warm-biased in step 1)
-        let controls = CIFilter.colorControls()
-        controls.inputImage = currentImage
-        controls.contrast = params.contrast
-        controls.saturation = 1.0 + (params.saturation - 1.0) * 0.35
-        currentImage = controls.outputImage ?? currentImage
+        // 4. Vibrance rather than uniform saturation: lifts muted colours, leaves already-vivid ones.
+        let vibrance = min(0.8, max(0, (params.saturation - 1.0) * 1.2))
+        if vibrance > 0.005 {
+            let filter = CIFilter.vibrance()
+            filter.inputImage = currentImage
+            filter.amount = vibrance
+            currentImage = filter.outputImage ?? currentImage
+        }
 
-        // 4. Crisp edges (CIUnsharpMask)
-        let sharpener = CIFilter.unsharpMask()
-        sharpener.inputImage = currentImage
-        sharpener.radius = 2.0
-        sharpener.intensity = params.sharpenIntensity
-        currentImage = sharpener.outputImage ?? currentImage
+        // 5. Crisp edges, radius relative to image size (≈2 px on a 2048 px edge).
+        if params.sharpenIntensity > 0.01 {
+            let sharpener = CIFilter.unsharpMask()
+            sharpener.inputImage = currentImage
+            sharpener.radius = Float(max(1.0, 0.001 * max(extent.width, extent.height)))
+            sharpener.intensity = params.sharpenIntensity
+            currentImage = sharpener.outputImage ?? currentImage
+        }
 
-        return currentImage
+        return currentImage.cropped(to: extent)
     }
 }
