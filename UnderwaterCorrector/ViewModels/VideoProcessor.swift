@@ -12,21 +12,21 @@ import Photos
 import UIKit
 import Combine
 
+@MainActor
 class VideoProcessor: ObservableObject {
     @Published var progress: Double = 0.0
     @Published var statusMessage: String = ""
     @Published var isProcessing: Bool = false
     
-    private let filterProcessor = FilterProcessor.shared
-    private let context: CIContext
-    private var videoPixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    nonisolated private let filterProcessor = FilterProcessor.shared
+    nonisolated private let context: CIContext
     
     // Export safeguards
-    private let frameProcessingTimeoutSeconds: TimeInterval = 12
+    nonisolated private let frameProcessingTimeoutSeconds: TimeInterval = 12
     private let exportMaxDimensionPhone: CGFloat = 1920
     private let exportMaxDimensionPad: CGFloat = 2048
     /// Seconds between Vision subject-mask keyframes during export (matches editor preview).
-    private let maskKeyframeInterval: Double = 0.5
+    nonisolated private let maskKeyframeInterval: Double = 0.5
     
     init() {
         // Create CIContext with automatic color space handling
@@ -45,14 +45,14 @@ class VideoProcessor: ObservableObject {
         defer { isProcessing = false }
         
         // Request AVAsset (Photos library or local file)
-        await MainActor.run { onProgress(0.05, "Loading video...") }
+        onProgress(0.05, "Loading video...")
         guard let avAsset = await asset.loadAVAsset(deliveryMode: .highQualityFormat, timeoutSeconds: 30) else {
             print("VideoProcessor: ERROR - Failed to load AVAsset")
             throw VideoProcessorError.assetLoadFailed
         }
         
         // Load video track properties (iOS 16+ async API)
-        await MainActor.run { onProgress(0.10, "Analyzing video...") }
+        onProgress(0.10, "Analyzing video...")
         let videoTracks = try await avAsset.loadTracks(withMediaType: .video)
         guard let videoTrack = videoTracks.first else {
             throw VideoProcessorError.noVideoTrack
@@ -72,8 +72,8 @@ class VideoProcessor: ObservableObject {
         try? FileManager.default.removeItem(at: outputURL)
         
         // Setup video writer
-        await MainActor.run { onProgress(0.15, "Preparing video writer...") }
-        guard let writer = try? await setupVideoWriter(
+        onProgress(0.15, "Preparing video writer...")
+        guard let writerSetup = try? await setupVideoWriter(
             outputURL: outputURL,
             videoSize: videoSize,
             frameRate: effectiveFrameRate
@@ -81,12 +81,15 @@ class VideoProcessor: ObservableObject {
             print("VideoProcessor: ERROR - Failed to setup video writer")
             throw VideoProcessorError.writerSetupFailed
         }
+        let writer = writerSetup.writer
+        let adaptor = writerSetup.adaptor
         
         // Process frames (progress will go from 0.20 to 0.90)
         do {
             try await processFrames(
                 asset: avAsset,
                 writer: writer,
+                adaptor: adaptor,
                 parameters: parameters,
                 outputSize: videoSize,
                 options: options,
@@ -102,7 +105,7 @@ class VideoProcessor: ObservableObject {
         }
         
         // Finalize - use async finishWriting(completionHandler:) for iOS 16+
-        await MainActor.run { onProgress(0.95, "Finalizing video...") }
+        onProgress(0.95, "Finalizing video...")
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             writer.finishWriting {
                 continuation.resume()
@@ -116,11 +119,11 @@ class VideoProcessor: ObservableObject {
         return outputURL
     }
     
-    private func setupVideoWriter(
+    nonisolated private func setupVideoWriter(
         outputURL: URL,
         videoSize: CGSize,
         frameRate: Double
-    ) async throws -> AVAssetWriter {
+    ) async throws -> (writer: AVAssetWriter, adaptor: AVAssetWriterInputPixelBufferAdaptor) {
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         
         // Video input
@@ -152,7 +155,6 @@ class VideoProcessor: ObservableObject {
             assetWriterInput: videoInput,
             sourcePixelBufferAttributes: sourceAttributes
         )
-        self.videoPixelBufferAdaptor = adaptor
         
         // Audio input (if available)
         let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
@@ -166,12 +168,13 @@ class VideoProcessor: ObservableObject {
             throw VideoProcessorError.writerSetupFailed
         }
         
-        return writer
+        return (writer, adaptor)
     }
     
-    private func processFrames(
+    nonisolated private func processFrames(
         asset: AVAsset,
         writer: AVAssetWriter,
+        adaptor: AVAssetWriterInputPixelBufferAdaptor,
         parameters: FilterParameters,
         outputSize: CGSize,
         options: FilterOptions,
@@ -214,7 +217,7 @@ class VideoProcessor: ObservableObject {
         guard let videoInput = writer.inputs.first(where: { $0.mediaType == .video }) else {
             throw VideoProcessorError.writerSetupFailed
         }
-        guard let adaptor = videoPixelBufferAdaptor, let pixelBufferPool = adaptor.pixelBufferPool else {
+        guard let pixelBufferPool = adaptor.pixelBufferPool else {
             throw VideoProcessorError.writerSetupFailed
         }
         let audioInput = writer.inputs.first { $0.mediaType == .audio }
@@ -415,7 +418,7 @@ class VideoProcessor: ObservableObject {
         return capped
     }
     
-    private func scaledInputImageIfNeeded(_ image: CIImage, targetSize: CGSize) -> CIImage {
+    nonisolated private func scaledInputImageIfNeeded(_ image: CIImage, targetSize: CGSize) -> CIImage {
         let extent = image.extent
         guard !extent.isEmpty, !extent.isInfinite else { return image }
         let scaleX = targetSize.width / extent.width
@@ -427,7 +430,7 @@ class VideoProcessor: ObservableObject {
         return image.transformed(by: transform)
     }
     
-    private func processCIImageWithTimeout(
+    nonisolated private func processCIImageWithTimeout(
         _ image: CIImage,
         parameters: FilterParameters,
         options: FilterOptions,
@@ -454,7 +457,7 @@ class VideoProcessor: ObservableObject {
         return output ?? image
     }
 
-    private static func reportFrameProgress(
+    nonisolated private static func reportFrameProgress(
         frameIndex: Int,
         frameTotal: Int,
         onProgress: @escaping (Double, String) -> Void
@@ -466,4 +469,3 @@ class VideoProcessor: ObservableObject {
         }
     }
 }
-
